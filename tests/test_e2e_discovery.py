@@ -42,3 +42,28 @@ def test_json_discovery_response_is_returned(monkeypatch):
     monkeypatch.setattr(discovery, "_get", lambda *args, **kwargs: _JsonResponse())
 
     assert discovery._json(None, "https://example.test/api/rooms") == {"rooms": []}
+
+
+def test_cam4_discovery_uses_model_thumbnails(monkeypatch):
+    class DirectoryResponse(_HtmlResponse):
+        text = """
+            <a href="/languages">Languages</a>
+            <a href="/menu2">Menu</a>
+            <div data-profile="nonmodel"></div>
+            <div data-item-type="thumbnail" data-profile="samplemodel"></div>
+            <div data-profile="Another_Model2" data-item-type="thumbnail"></div>
+            <div data-item-type="thumbnail" data-profile="samplemodel"></div>
+            <div data-item-type="thumbnail" data-profile=""></div>
+        """
+
+    def fake_get(session, url):
+        assert url == "https://www.cam4.com/female"
+        return DirectoryResponse()
+
+    monkeypatch.delenv("STRMNTR_E2E_MODEL_C4", raising=False)
+    monkeypatch.setattr(discovery, "_get", fake_get)
+
+    assert discovery.discover("C4") == (
+        [discovery.LiveCandidate("samplemodel"), discovery.LiveCandidate("Another_Model2")],
+        None,
+    )

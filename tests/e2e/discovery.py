@@ -20,6 +20,7 @@ from dataclasses import dataclass
 from typing import Callable
 from urllib.parse import quote
 
+from bs4 import BeautifulSoup
 from curl_cffi import requests as curl_requests
 
 
@@ -142,18 +143,11 @@ def _discover_bongacams() -> list[LiveCandidate]:
 
 def _discover_cam4() -> list[LiveCandidate]:
     session = _session()
-    html = _get(session, "https://hu.cam4.com/female/cams/online/hd").text
-    usernames = re.findall(r'href="/([A-Za-z0-9_.-]+)"', html)
-
-    # Prefer names that look like model handles (mixed case, digits or an
-    # underscore) so the test does not spend its time probing static pages.
-    def rank(username: str):
-        looks_like_model = any(c.isupper() or c.isdigit() or c == "_" for c in username)
-        return (not looks_like_model, username)
-
-    return [
-        LiveCandidate(username) for username in sorted(_unique(usernames), key=rank) if username not in _NON_MODEL_PATHS
-    ]
+    html = _get(session, "https://www.cam4.com/female").text
+    directory = BeautifulSoup(html, "html.parser")
+    thumbnails = directory.select('[data-item-type="thumbnail"][data-profile]')
+    usernames = (card["data-profile"] for card in thumbnails)
+    return [LiveCandidate(username) for username in _unique(usernames) if isinstance(username, str)]
 
 
 def _discover_camscom() -> list[LiveCandidate]:
