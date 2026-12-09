@@ -278,18 +278,20 @@ class StripChat(RoomIdBot):
                         self.country = lang.upper()
                         break
 
-        status = self.lastInfo['model'].get('status')
-        if status == "public" and self.lastInfo["isCamAvailable"] and self.lastInfo["isCamActive"]:
+        model = self.lastInfo['model']
+        status = model.get('status')
+        cam_active = self.lastInfo.get('isCamActive', model.get('isOnline') is True)
+        if status == "public" and self.lastInfo.get('isCamAvailable') and cam_active:
             return Status.PUBLIC
         if status in self._PRIVATE_STATUSES:
             return Status.PRIVATE
         if status in self._OFFLINE_STATUSES:
             return Status.OFFLINE
-        if self.lastInfo['model'].get('isDeleted') is True:
+        if model.get('isDeleted') is True:
             return Status.NOTEXIST
         if data['user'].get('isGeoBanned') is True:
             return Status.RESTRICTED
-        self.logger.warn(f'Got unknown status: {status}')
+        self.logger.warning(f'Got unknown status: {status}')
         return Status.UNKNOWN
 
     @classmethod
