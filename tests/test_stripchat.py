@@ -1,3 +1,4 @@
+import json
 import logging
 
 import pytest
@@ -5,6 +6,28 @@ import pytest
 from streamonitor.enums import Status
 from streamonitor.sites.stripchat import StripChat
 from streamonitor.sites.stripchat_vr import StripChatVR
+
+
+def test_mouflon_key_cache_is_shared_with_subclasses(monkeypatch, tmp_path):
+    """A subclass must fill the cache used by StripChat.getMouflonDecKey().
+
+    ``_load_mouflon_cache`` is called on the instance's class, so constructing
+    a StripChatVR used to populate ``StripChatVR._mouflon_keys`` while the
+    playlist parser looked the key up on ``StripChat``.  The result was an
+    empty ``getVideoUrl()`` for every VR stream.
+    """
+    cache_file = tmp_path / 'stripchat_mouflon_keys.json'
+    cache_file.write_text(json.dumps({'pkey123': 'plain123'}))
+    monkeypatch.setattr(StripChat, '_mouflon_keys', None)
+    monkeypatch.setattr(StripChatVR, '_mouflon_keys', None)
+    monkeypatch.setattr(StripChat, '_mouflon_cache_filename', str(cache_file))
+
+    StripChatVR._load_mouflon_cache()
+
+    assert StripChat._mouflon_keys == {'pkey123': 'plain123'}
+    assert StripChat.getMouflonDecKey('pkey123') == 'plain123'
+    document = '#EXTM3U\n#EXT-X-MOUFLON:PSCH:v2:pkey123\n'
+    assert StripChat._getMouflonFromM3U(document) == ('v2', 'pkey123', 'plain123')
 
 
 @pytest.mark.parametrize('site', [StripChat, StripChatVR])
