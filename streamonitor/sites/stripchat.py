@@ -31,14 +31,18 @@ class StripChat(RoomIdBot):
 
     @classmethod
     def _load_mouflon_cache(cls):
-        if cls._mouflon_keys is not None:
+        # Key lookups are made through StripChat.getMouflonDecKey(), so the
+        # cache must live on the base class.  A subclass such as StripChatVR
+        # would otherwise fill StripChatVR._mouflon_keys (because ``cls`` is
+        # the subclass) while the lookup still reads the empty base cache.
+        if StripChat._mouflon_keys is not None:
             return
-        cls._mouflon_keys = {}
+        StripChat._mouflon_keys = {}
         if not os.path.exists(cls._mouflon_cache_filename):
             return
         try:
             with open(cls._mouflon_cache_filename) as f:
-                cls._mouflon_keys.update(json.load(f))
+                StripChat._mouflon_keys.update(json.load(f))
             print('Loaded StripChat mouflon key cache')
         except Exception as e:
             print('Error loading mouflon key cache:', e)
