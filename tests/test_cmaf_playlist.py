@@ -9,12 +9,17 @@ from __future__ import annotations
 
 import logging
 from pathlib import Path
+from types import SimpleNamespace
+from urllib.parse import urljoin
 
+import m3u8
 import pytest
+import requests
 
 import streamonitor.bot as bot_module
 from streamonitor.bot import Bot
-from streamonitor.sites import myfreecams
+from streamonitor.downloaders import hls_relay
+from streamonitor.sites import chaturbate, myfreecams
 from streamonitor.sites.chaturbate import Chaturbate
 from streamonitor.sites.myfreecams import MyFreeCams
 
@@ -163,17 +168,71 @@ def test_myfreecams_returns_none_when_master_is_unavailable(monkeypatch):
     assert bot.getVideoUrl(refresh=True) is None
 
 
-def test_chaturbate_llhls_uses_shared_cmaf_helper(monkeypatch):
+@pytest.mark.parametrize('select_master', [True, False])
+def test_chaturbate_relay_selects_master_and_preserves_media_ranges(monkeypatch, select_master):
+    monkeypatch.setattr(chaturbate, 'CMAF_MASTER_PLAYLIST', select_master)
     bot = Chaturbate("tester")
     bot.lastInfo = {"url": CB_MASTER_URL}
     monkeypatch.setattr(bot, "getStatus", lambda: None)
-    calls = []
+    direct_session = FakeSession(FakeResponse(403))
+    monkeypatch.setattr(bot, 'session', direct_session)
+    upstream_base = 'https://cdn.example/redirected/'
+    upstream_calls = []
 
-    def fake_get_cmaf(url, **kwargs):
-        calls.append((url, kwargs))
-        return "cmaf-result"
+    class RelaySession:
+        def __init__(self, *, impersonate):
+            assert impersonate == 'chrome'
 
-    monkeypatch.setattr(bot, "getCmafPlaylist", fake_get_cmaf)
+        def __enter__(self):
+            return self
 
-    assert bot.getVideoUrl() == "cmaf-result"
-    assert calls == [(CB_MASTER_URL, {"enabled": True})]
+        def __exit__(self, *args):
+            pass
+
+        def get(self, url, *, headers, **kwargs):
+            byte_range = headers.get('Range')
+            upstream_calls.append((url, byte_range))
+            if url == CB_MASTER_URL:
+                content = MASTER_PLAYLIST.replace('chunklist_vo_720.m3u8', 'video')
+                return SimpleNamespace(
+                    url=upstream_base + 'master', content=content.encode(), status_code=200,
+                    headers={'Content-Type': 'application/vnd.apple.mpegurl', 'Accept-Ranges': 'bytes'},
+                )
+            if url == upstream_base + 'video':
+                return SimpleNamespace(
+                    url=url, content=b'#EXTM3U\n#EXTINF:4,\nsegment.m4s\n', status_code=200, headers={},
+                )
+            assert url == upstream_base + 'segment.m4s'
+            return SimpleNamespace(
+                url=url, content=b'23', status_code=206,
+                headers={'Content-Range': 'bytes 2-3/8', 'Accept-Ranges': 'bytes'},
+            )
+
+    def fake_ffmpeg(bot, url, filename):
+        headers = {'Range': 'bytes=2-3'}
+        master = requests.get(url, headers=headers, timeout=5)
+        assert master.status_code == 200
+        assert 'Accept-Ranges' not in master.headers
+        parsed_master = m3u8.loads(master.text)
+        resolutions = [playlist.stream_info.resolution for playlist in parsed_master.playlists]
+        assert resolutions == ([(1280, 720)] if select_master else [(320, 180), (1280, 720)])
+        assert parsed_master.media[0].group_id == parsed_master.playlists[-1].stream_info.audio
+        media_url = urljoin(url, parsed_master.playlists[-1].uri)
+        media = requests.get(media_url, headers=headers, timeout=5)
+        assert media.status_code == 200
+        segment_url = urljoin(media_url, m3u8.loads(media.text).segments[0].uri)
+        segment = requests.get(segment_url, headers=headers, timeout=5)
+        assert segment.status_code == 206
+        assert segment.headers['Content-Range'] == 'bytes 2-3/8'
+        assert segment.content == b'23'
+        return True
+
+    monkeypatch.setattr(hls_relay.requests, 'Session', RelaySession)
+    monkeypatch.setattr(hls_relay, 'getVideoFfmpeg', fake_ffmpeg)
+    url = bot.getVideoUrl()
+    assert url == CB_MASTER_URL
+    assert direct_session.calls == []
+    assert bot.getVideo(bot, url, 'out.mp4')
+    assert upstream_calls == [
+        (CB_MASTER_URL, None), (upstream_base + 'video', None), (upstream_base + 'segment.m4s', 'bytes=2-3'),
+    ]

@@ -1,9 +1,11 @@
 import re
+from functools import partial
 
 import requests
 
 from parameters import CMAF_MASTER_PLAYLIST
 from streamonitor.bot import Bot
+from streamonitor.downloaders.hls_relay import getVideoBrowserHLS
 from streamonitor.enums import Gender, Status
 
 
@@ -21,6 +23,9 @@ class Chaturbate(Bot):
 
     def __init__(self, username):
         super().__init__(username)
+        self.getVideo = partial(
+            getVideoBrowserHLS, select_master=self.selectCmafMaster if CMAF_MASTER_PLAYLIST else None
+        )
         self.sleep_on_offline = 30
         self.sleep_on_error = 60
 
@@ -35,7 +40,7 @@ class Chaturbate(Bot):
             return None
 
         if 'llhls.m3u8' in url:
-            return self.getCmafPlaylist(url, enabled=CMAF_MASTER_PLAYLIST)
+            return url
 
         if self.lastInfo.get('cmaf_edge'):
             url = url.replace('playlist.m3u8', 'playlist_sfm4s.m3u8')
