@@ -195,16 +195,23 @@ def test_chaturbate_relay_selects_master_and_preserves_media_ranges(monkeypatch,
             if url == CB_MASTER_URL:
                 content = MASTER_PLAYLIST.replace('chunklist_vo_720.m3u8', 'video')
                 return SimpleNamespace(
-                    url=upstream_base + 'master', content=content.encode(), status_code=200,
+                    url=upstream_base + 'master',
+                    content=content.encode(),
+                    status_code=200,
                     headers={'Content-Type': 'application/vnd.apple.mpegurl', 'Accept-Ranges': 'bytes'},
                 )
             if url == upstream_base + 'video':
                 return SimpleNamespace(
-                    url=url, content=b'#EXTM3U\n#EXTINF:4,\nsegment.m4s\n', status_code=200, headers={},
+                    url=url,
+                    content=b'#EXTM3U\n#EXTINF:4,\nsegment.m4s\n',
+                    status_code=200,
+                    headers={},
                 )
             assert url == upstream_base + 'segment.m4s'
             return SimpleNamespace(
-                url=url, content=b'23', status_code=206,
+                url=url,
+                content=b'23',
+                status_code=206,
                 headers={'Content-Range': 'bytes 2-3/8', 'Accept-Ranges': 'bytes'},
             )
 
@@ -234,5 +241,7 @@ def test_chaturbate_relay_selects_master_and_preserves_media_ranges(monkeypatch,
     assert direct_session.calls == []
     assert bot.getVideo(bot, url, 'out.mp4')
     assert upstream_calls == [
-        (CB_MASTER_URL, None), (upstream_base + 'video', None), (upstream_base + 'segment.m4s', 'bytes=2-3'),
+        (CB_MASTER_URL, None),
+        (upstream_base + 'video', None),
+        (upstream_base + 'segment.m4s', 'bytes=2-3'),
     ]

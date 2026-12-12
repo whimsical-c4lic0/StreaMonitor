@@ -78,7 +78,7 @@ def getVideoBrowserHLS(self, url, filename, *, select_master=None):
                 self.send_error(404)
                 return
             try:
-                key = path[len(prefix):].rsplit('.', 1)[0]
+                key = path[len(prefix) :].rsplit('.', 1)[0]
                 if key == 'master' and local_master is not None:
                     content = _rewrite_playlist(local_master, '', relay_url).encode()
                     self.send_response(200)
@@ -113,12 +113,16 @@ def getVideoBrowserHLS(self, url, filename, *, select_master=None):
                             try:
                                 text = select_master(response.url, text) or text
                             except Exception as exc:
-                                logger.warning('CMAF resolution selection failed (%s); using the full master', type(exc).__name__)
+                                logger.warning(
+                                    'CMAF resolution selection failed (%s); using the full master', type(exc).__name__
+                                )
                         content = _rewrite_playlist(text, response.url, relay_url).encode()
                 if response.status_code >= 400:
                     logger.warning('HLS relay upstream returned HTTP %s', response.status_code)
                 self.send_response(response.status_code)
-                forwarded_headers = ('Content-Type',) if rewritten else ('Content-Type', 'Content-Range', 'Accept-Ranges')
+                forwarded_headers = (
+                    ('Content-Type',) if rewritten else ('Content-Type', 'Content-Range', 'Accept-Ranges')
+                )
                 for name in forwarded_headers:
                     value = response.headers.get(name)
                     if value:
@@ -158,7 +162,8 @@ def getVideoBrowserHLS(self, url, filename, *, select_master=None):
     try:
         initial = (
             f'http://127.0.0.1:{server.server_port}/{token}/master.m3u8'
-            if local_master is not None else relay_url(str(url), is_playlist=True)
+            if local_master is not None
+            else relay_url(str(url), is_playlist=True)
         )
         return getVideoFfmpeg(self, initial, filename)
     finally:
