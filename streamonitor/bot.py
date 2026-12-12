@@ -779,64 +779,67 @@ class Bot(Thread):
                     return url
                 master_text = result.text
 
-            master = m3u8.loads(master_text)
-            if not master.is_variant:
-                self.logger.debug("CMAF playlist is not a master playlist, falling back to its URL")
-                return url
-
-            audio_media = {}
-            for media in master.media:
-                if media.type != 'AUDIO' or not media.uri:
-                    continue
-                audio_media[media.group_id] = {
-                    'group_id': media.group_id,
-                    'name': media.name,
-                    'channels': getattr(media, 'channels', None),
-                    'uri': urljoin(url, media.uri),
-                }
-
-            variants = []
-            for playlist in master.playlists:
-                stream_info = playlist.stream_info
-                resolution = stream_info.resolution if type(stream_info.resolution) is tuple else (0, 0)
-                variants.append(
-                    {
-                        'url': urljoin(url, playlist.uri),
-                        'resolution': resolution,
-                        'frame_rate': stream_info.frame_rate,
-                        'bandwidth': stream_info.bandwidth,
-                        'codecs': getattr(stream_info, 'codecs', None),
-                        'audio_group': getattr(stream_info, 'audio', None),
-                    }
-                )
-
-            if not variants:
-                self.logger.warning("CMAF master playlist has no variants, falling back to master URL")
-                return url
-
-            selected = self._selectSource(variants)
-            if selected is None:
-                return url
-
-            if selected['resolution'][1] != 0:
-                frame_rate = ''
-                if selected['frame_rate'] is not None and selected['frame_rate'] != 0:
-                    frame_rate = f" {selected['frame_rate']}fps"
-                self.logger.info(
-                    f"Selected {selected['resolution'][0]}x{selected['resolution'][1]}{frame_rate} resolution (CMAF)"
-                )
-
-            audio_group = selected['audio_group']
-            media = audio_media.get(audio_group) if audio_group else None
-            if media is None:
-                self.logger.warning("No matching audio group in CMAF master playlist, falling back to master URL")
-                return url
-
-            content = self._buildMasterPlaylist(master, selected, media)
-            return self._writeMasterPlaylist(content)
+            content = self.selectCmafMaster(url, master_text)
+            return self._writeMasterPlaylist(content) if content is not None else url
         except Exception as e:
             self.logger.warning(f"Failed to build local CMAF master playlist ({e}), falling back to master URL")
             return url
+
+    def selectCmafMaster(self, url, master_text):
+        """Pair the configured video variant with its audio without writing a file."""
+        master = m3u8.loads(master_text)
+        if not master.is_variant:
+            return None
+
+        audio_media = {}
+        for media in master.media:
+            if media.type != 'AUDIO' or not media.uri:
+                continue
+            audio_media[media.group_id] = {
+                'group_id': media.group_id,
+                'name': media.name,
+                'channels': getattr(media, 'channels', None),
+                'uri': urljoin(url, media.uri),
+            }
+
+        variants = []
+        for playlist in master.playlists:
+            stream_info = playlist.stream_info
+            resolution = stream_info.resolution if type(stream_info.resolution) is tuple else (0, 0)
+            variants.append(
+                {
+                    'url': urljoin(url, playlist.uri),
+                    'resolution': resolution,
+                    'frame_rate': stream_info.frame_rate,
+                    'bandwidth': stream_info.bandwidth,
+                    'codecs': getattr(stream_info, 'codecs', None),
+                    'audio_group': getattr(stream_info, 'audio', None),
+                }
+            )
+
+        if not variants:
+            self.logger.warning("CMAF master playlist has no variants, falling back to master URL")
+            return None
+
+        selected = self._selectSource(variants)
+        if selected is None:
+            return None
+
+        if selected['resolution'][1] != 0:
+            frame_rate = ''
+            if selected['frame_rate'] is not None and selected['frame_rate'] != 0:
+                frame_rate = f" {selected['frame_rate']}fps"
+            self.logger.info(
+                f"Selected {selected['resolution'][0]}x{selected['resolution'][1]}{frame_rate} resolution (CMAF)"
+            )
+
+        audio_group = selected['audio_group']
+        media = audio_media.get(audio_group) if audio_group else None
+        if media is None:
+            self.logger.warning("No matching audio group in CMAF master playlist, falling back to master URL")
+            return None
+
+        return self._buildMasterPlaylist(master, selected, media)
 
     @staticmethod
     def _buildMasterPlaylist(master, variant, media):
