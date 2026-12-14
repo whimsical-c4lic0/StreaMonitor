@@ -12,11 +12,14 @@ from pathlib import Path
 @contextmanager
 def recording_lock(folder):
     """Serialize capture, recovery and cleanup, including across monitor processes."""
-    folder = Path(folder)
-    folder.mkdir(parents=True, exist_ok=True)
+    # Mirror the destination name on the same filesystem so case handling and
+    # ownership agree even when monitors mount the downloads root differently.
+    folder = Path(folder).resolve()
+    locks = folder.parent / '.streamonitor-locks'
+    locks.mkdir(parents=True, exist_ok=True)
     # Keep the lock inode stable: deleting it could let a second owner lock a
     # different inode. Closing the descriptor releases ownership even on crash.
-    with (folder / '.streamonitor.lock').open('a+b') as handle:
+    with (locks / folder.name).open('a+b') as handle:
         if os.name == 'nt':
             import msvcrt
 
