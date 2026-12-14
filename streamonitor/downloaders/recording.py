@@ -27,9 +27,18 @@ def probe_media(path, ffmpeg):
     probe = binary.with_name('ffprobe' + binary.suffix)
     try:
         result = run_bounded(
-            [str(probe) if probe.is_file() else 'ffprobe', '-v', 'error', '-show_entries',
-             'stream=codec_type,codec_name,width,height,sample_rate,channels,time_base,nb_frames',
-             '-of', 'json', str(path)], timeout=FFMPEG_PROBE_TIMEOUT, stdout=subprocess.PIPE,
+            [
+                str(probe) if probe.is_file() else 'ffprobe',
+                '-v',
+                'error',
+                '-show_entries',
+                'stream=codec_type,codec_name,width,height,sample_rate,channels,time_base,nb_frames',
+                '-of',
+                'json',
+                str(path),
+            ],
+            timeout=FFMPEG_PROBE_TIMEOUT,
+            stdout=subprocess.PIPE,
         )
         if not result.ok or result.stderr or not result.stdout:
             return None
@@ -44,8 +53,25 @@ def probe_media(path, ffmpeg):
 
 def decodes(path, ffmpeg, timeout, logger):
     """A readable index and correct packet count do not prove the payload decodes."""
-    result = run_bounded([ffmpeg, '-nostdin', '-v', 'error', '-xerror', '-i', str(path),
-                          '-map', '0:v:0', '-map', '0:a:0?', '-f', 'null', '-'], timeout=timeout)
+    result = run_bounded(
+        [
+            ffmpeg,
+            '-nostdin',
+            '-v',
+            'error',
+            '-xerror',
+            '-i',
+            str(path),
+            '-map',
+            '0:v:0',
+            '-map',
+            '0:a:0?',
+            '-f',
+            'null',
+            '-',
+        ],
+        timeout=timeout,
+    )
     if result.ok and not result.stderr:
         return True
     logger.error(f'Playback validation failed for {path}: {format_failure(result)}')
@@ -94,8 +120,19 @@ def _copy_prefix(source, dest, remaining):
             remaining -= len(block)
 
 
-def remux(source, target, *, ffmpeg, timeout, logger=None, segment_time=None, segment_pattern=None,
-          input_options=(), minimum_size=1, debug=False):
+def remux(
+    source,
+    target,
+    *,
+    ffmpeg,
+    timeout,
+    logger=None,
+    segment_time=None,
+    segment_pattern=None,
+    input_options=(),
+    minimum_size=1,
+    debug=False,
+):
     """Publish only complete outputs. Keep the original on any FFmpeg failure."""
     logger = logger or logging.getLogger(__name__)
     source, target = Path(source), Path(target)
@@ -115,9 +152,25 @@ def remux(source, target, *, ffmpeg, timeout, logger=None, segment_time=None, se
                 logger.warning(f'Recovering complete fragments from {source.name}; retaining torn original')
                 media = folder / 'prefix.input'
                 _copy_prefix(source, media, prefix)
-            cmd = [ffmpeg, '-nostdin', '-hide_banner', '-loglevel', 'error', '-xerror',
-                   *input_options, '-i', str(media), '-map', '0:v:0', '-map', '0:a:0?',
-                   '-c', 'copy', '-abort_on', 'empty_output_stream']
+            cmd = [
+                ffmpeg,
+                '-nostdin',
+                '-hide_banner',
+                '-loglevel',
+                'error',
+                '-xerror',
+                *input_options,
+                '-i',
+                str(media),
+                '-map',
+                '0:v:0',
+                '-map',
+                '0:a:0?',
+                '-c',
+                'copy',
+                '-abort_on',
+                'empty_output_stream',
+            ]
             name = target.name
             if segment_time is not None:
                 cmd.extend(['-f', 'segment', '-reset_timestamps', '1', '-segment_time', str(segment_time)])
@@ -132,7 +185,9 @@ def remux(source, target, *, ffmpeg, timeout, logger=None, segment_time=None, se
                 logger.error(f'Could not finalize {source.name}, retaining source: {format_failure(result)}')
                 return False
             outputs = sorted(p for p in folder.iterdir() if p != media)
-            if not outputs or any(not p.is_file() or p.stat().st_size < minimum_size or not probe_media(p, ffmpeg) for p in outputs):
+            if not outputs or any(
+                not p.is_file() or p.stat().st_size < minimum_size or not probe_media(p, ffmpeg) for p in outputs
+            ):
                 logger.error(f'No complete output for {source.name}, retaining source')
                 return False
             if any((target.parent / p.name).exists() for p in outputs):

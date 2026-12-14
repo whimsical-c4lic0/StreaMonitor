@@ -260,8 +260,9 @@ def getVideoFfmpeg(self, url, filename):
             os.unlink(output_path)
             return False
         if output_path != filename:
-            saved = remux(output_path, filename, ffmpeg=FFMPEG_PATH, timeout=FFMPEG_REMUX_TIMEOUT,
-                          logger=self.logger, debug=DEBUG)
+            saved = remux(
+                output_path, filename, ffmpeg=FFMPEG_PATH, timeout=FFMPEG_REMUX_TIMEOUT, logger=self.logger, debug=DEBUG
+            )
             return saved and not error
     else:
         segments = segmentFiles()
@@ -273,7 +274,8 @@ def getVideoFfmpeg(self, url, filename):
                 error = True
             elif CONTAINER == 'mp4':
                 target = path.removesuffix('.capture.mp4') + '.mp4'
-                if not remux(path, target, ffmpeg=FFMPEG_PATH, timeout=FFMPEG_REMUX_TIMEOUT,
-                             logger=self.logger, debug=DEBUG):
+                if not remux(
+                    path, target, ffmpeg=FFMPEG_PATH, timeout=FFMPEG_REMUX_TIMEOUT, logger=self.logger, debug=DEBUG
+                ):
                     error = True
     return not error

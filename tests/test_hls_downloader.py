@@ -297,9 +297,12 @@ def test_reconnect_skips_committed_window_and_accepts_discontinuity(server, tmp_
     url = base + '/live.m3u8'
 
     def window(epoch, token):
-        return Response(body=(f'#EXTM3U\n#EXT-X-MEDIA-SEQUENCE:42\n#EXT-X-DISCONTINUITY-SEQUENCE:{epoch}\n'
-                              f'#EXT-X-MAP:URI="init.mp4"\n#EXTINF:1,\nseg.ts?token={token}\n'
-                              + ('#EXT-X-ENDLIST\n' if ended else '')).encode())
+        return Response(
+            body=(
+                f'#EXTM3U\n#EXT-X-MEDIA-SEQUENCE:42\n#EXT-X-DISCONTINUITY-SEQUENCE:{epoch}\n'
+                f'#EXT-X-MAP:URI="init.mp4"\n#EXTINF:1,\nseg.ts?token={token}\n' + ('#EXT-X-ENDLIST\n' if ended else '')
+            ).encode()
+        )
 
     state.routes['/init.mp4'] = Response(body=b'header')
     state.routes['/seg.ts'] = Response(body=b'media')

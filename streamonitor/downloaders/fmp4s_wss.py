@@ -17,7 +17,10 @@ def getVideoWSSVR(self, url, filename):
     def execute():
         nonlocal error
         try:
-            with open(tmpfilename, 'xb') as outfile, closing(create_connection(url.replace('fmp4s://', 'wss://'), timeout=10)) as conn:
+            with (
+                open(tmpfilename, 'xb') as outfile,
+                closing(create_connection(url.replace('fmp4s://', 'wss://'), timeout=10)) as conn,
+            ):
                 conn.send('{"url":"stream/hello","version":"0.0.1"}')
                 while not cancel.is_set():
                     message = json.loads(conn.recv())
@@ -59,6 +62,14 @@ def getVideoWSSVR(self, url, filename):
     if not os.path.getsize(tmpfilename):
         os.unlink(tmpfilename)
         return False
-    saved = remux(tmpfilename, filename, ffmpeg=FFMPEG_PATH, timeout=FFMPEG_REMUX_TIMEOUT,
-                  logger=self.logger, segment_time=SEGMENT_TIME, input_options=('-ignore_editlist', '1'), debug=DEBUG)
+    saved = remux(
+        tmpfilename,
+        filename,
+        ffmpeg=FFMPEG_PATH,
+        timeout=FFMPEG_REMUX_TIMEOUT,
+        logger=self.logger,
+        segment_time=SEGMENT_TIME,
+        input_options=('-ignore_editlist', '1'),
+        debug=DEBUG,
+    )
     return saved and not error

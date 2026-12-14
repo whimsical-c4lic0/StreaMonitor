@@ -310,9 +310,12 @@ def testWatchdogStopsStalledRecording(tmp_path, monkeypatch):
 def testWatchdogLeavesGrowingRecordingAlone(tmp_path, monkeypatch):
     output = tmp_path / "tester-20260101-000000.mp4"
     capture = output.with_suffix('.capture.mp4')
-    fake = makeFakeFfmpeg(tmp_path, f'''for out in "$@"; do :; done
+    fake = makeFakeFfmpeg(
+        tmp_path,
+        f'''for out in "$@"; do :; done
 if [ "$1" = -nostdin ]; then cp '{capture}' "$out"; exit $?; fi
-for i in 1 2 3 4 5 6 7 8; do echo x >> '{capture}'; sleep 0.3; done''')
+for i in 1 2 3 4 5 6 7 8; do echo x >> '{capture}'; sleep 0.3; done''',
+    )
     monkeypatch.setattr('streamonitor.downloaders.recording.probe_media', lambda *_: True)
     monkeypatch.setattr(ffmpeg_module, "FFMPEG_PATH", fake)
     monkeypatch.setattr(ffmpeg_module, "FFMPEG_READRATE", 0)
@@ -477,9 +480,35 @@ def testCapturePublishesSeekableMp4(tmp_path, monkeypatch, segment_time):
     monkeypatch.setattr(ffmpeg_module, 'SEGMENT_TIME', segment_time)
     monkeypatch.setattr(ffmpeg_module, 'CONTAINER', 'mp4')
     playlist = tmp_path / 'live.m3u8'
-    subprocess.run([FFMPEG, '-v', 'error', '-f', 'lavfi', '-i', 'testsrc=size=160x120:rate=15',
-                    '-f', 'lavfi', '-i', 'sine=frequency=440', '-t', '3', '-c:v', 'libx264',
-                    '-g', '15', '-c:a', 'aac', '-f', 'hls', '-hls_time', '1', str(playlist)], check=True)
+    subprocess.run(
+        [
+            FFMPEG,
+            '-v',
+            'error',
+            '-f',
+            'lavfi',
+            '-i',
+            'testsrc=size=160x120:rate=15',
+            '-f',
+            'lavfi',
+            '-i',
+            'sine=frequency=440',
+            '-t',
+            '3',
+            '-c:v',
+            'libx264',
+            '-g',
+            '15',
+            '-c:a',
+            'aac',
+            '-f',
+            'hls',
+            '-hls_time',
+            '1',
+            str(playlist),
+        ],
+        check=True,
+    )
     output = tmp_path / 'show.mp4'
     assert getVideoFfmpeg(FakeBot(), playlist, str(output))
     outputs = sorted(tmp_path.glob('show*.mp4'))
@@ -489,8 +518,10 @@ def testCapturePublishesSeekableMp4(tmp_path, monkeypatch, segment_time):
     for path in outputs:
         data = path.read_bytes()
         assert b'moof' not in data and data.index(b'moov') < data.index(b'mdat')
-        subprocess.run([FFMPEG, '-v', 'error', '-xerror', '-i', str(path), '-map', '0:v', '-map', '0:a',
-                        '-f', 'null', '-'], check=True)
+        subprocess.run(
+            [FFMPEG, '-v', 'error', '-xerror', '-i', str(path), '-map', '0:v', '-map', '0:a', '-f', 'null', '-'],
+            check=True,
+        )
 
 
 def testRecoveryDoesNotSkipUnresolvedCapture(tmp_path, monkeypatch):

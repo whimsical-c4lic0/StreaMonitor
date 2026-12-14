@@ -387,10 +387,14 @@ class Bot(Thread):
             # The concat demuxer reports success even when it stops at a part
             # it cannot read, so a much smaller result means a partial merge.
             merged = probe_media(merged_path, FFMPEG_PATH) if result.ok and merged_size else None
-            if (merged and not result.stderr and merged_size >= total_size * 0.85
-                    and len(merged[1]) == len(expected)
-                    and all(not count or actual == count for actual, count in zip(merged[1], expected))
-                    and decodes(merged_path, FFMPEG_PATH, FFMPEG_REMUX_TIMEOUT, self.logger)):
+            if (
+                merged
+                and not result.stderr
+                and merged_size >= total_size * 0.85
+                and len(merged[1]) == len(expected)
+                and all(not count or actual == count for actual, count in zip(merged[1], expected))
+                and decodes(merged_path, FFMPEG_PATH, FFMPEG_REMUX_TIMEOUT, self.logger)
+            ):
                 with staging(Path(base).parent) as folder:
                     staged = folder / Path(base).name
                     os.replace(merged_path, staged)
@@ -428,7 +432,7 @@ class Bot(Thread):
         for entry in entries:
             temp = self._TEMP_PATTERN.search(entry.name)
             if temp:
-                pending.add(re.sub(r'\.part\d+$', '', entry.name[:temp.start()]))
+                pending.add(re.sub(r'\.part\d+$', '', entry.name[: temp.start()]))
                 continue
             match = self._PART_PATTERN.match(entry.name)
             if not match or not entry.is_file():
@@ -457,8 +461,12 @@ class Bot(Thread):
             return False
         with entries as iterator:
             for entry in iterator:
-                if (entry.name.startswith(stem) and entry.name.endswith(ext)
-                        and entry.name[len(stem):-len(ext)].isdigit() and entry.is_file()):
+                if (
+                    entry.name.startswith(stem)
+                    and entry.name.endswith(ext)
+                    and entry.name[len(stem) : -len(ext)].isdigit()
+                    and entry.is_file()
+                ):
                     return True
         return False
 
@@ -470,13 +478,19 @@ class Bot(Thread):
             os.unlink(temp_path)
             return False
         capture = match.group() == '.capture.mp4'
-        target = temp_path[:match.start()] + ('.mp4' if capture else '.' + CONTAINER)
+        target = temp_path[: match.start()] + ('.mp4' if capture else '.' + CONTAINER)
         if self._hasSegmentFiles(target):
             self.logger.warning(f'Segments already exist, retaining {temp_path}')
             return False
-        return remux(temp_path, target, ffmpeg=FFMPEG_PATH, timeout=FFMPEG_REMUX_TIMEOUT,
-                     logger=self.logger, segment_time=None if capture else SEGMENT_TIME,
-                     input_options=('-ignore_editlist', '1') if match.group() == '.tmp.mp4' else ())
+        return remux(
+            temp_path,
+            target,
+            ffmpeg=FFMPEG_PATH,
+            timeout=FFMPEG_REMUX_TIMEOUT,
+            logger=self.logger,
+            segment_time=None if capture else SEGMENT_TIME,
+            input_options=('-ignore_editlist', '1') if match.group() == '.tmp.mp4' else (),
+        )
 
     def recoverOrphanedRecordings(self):
         """Finish recordings a previous process left behind.

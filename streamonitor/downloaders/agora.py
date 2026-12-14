@@ -87,9 +87,17 @@ def _segment_prefix(filename: str, suffix: str = "") -> tuple[str, str]:
 
 def finalize_recording(source: str, filename: str, logger=None, suffix: str = "") -> bool:
     target = os.path.splitext(filename)[0] + '.' + CONTAINER
-    return remux(source, target, ffmpeg=FFMPEG_PATH, timeout=parameters.FFMPEG_REMUX_TIMEOUT,
-                 logger=logger, segment_time=parameters.SEGMENT_TIME, minimum_size=_MIN_PLAYABLE_SIZE,
-                 segment_pattern=_segment_prefix(filename, suffix)[1], debug=DEBUG)
+    return remux(
+        source,
+        target,
+        ffmpeg=FFMPEG_PATH,
+        timeout=parameters.FFMPEG_REMUX_TIMEOUT,
+        logger=logger,
+        segment_time=parameters.SEGMENT_TIME,
+        minimum_size=_MIN_PLAYABLE_SIZE,
+        segment_pattern=_segment_prefix(filename, suffix)[1],
+        debug=DEBUG,
+    )
 
 
 class AgoraDownloader:
@@ -369,7 +377,11 @@ class AgoraDownloader:
         if os.path.isfile(temp) and os.path.getsize(temp) > 0:
             return temp
         base = os.path.splitext(temp)[0]
-        candidates = [path for path in glob.glob(glob.escape(base) + "*.mp4") if os.path.isfile(path) and os.path.getsize(path) > 0]
+        candidates = [
+            path
+            for path in glob.glob(glob.escape(base) + "*.mp4")
+            if os.path.isfile(path) and os.path.getsize(path) > 0
+        ]
         if not candidates:
             return None
         return max(candidates, key=os.path.getmtime)

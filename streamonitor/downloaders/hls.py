@@ -128,8 +128,11 @@ class _Progress:
             key = (epoch, segment.media_sequence) if sequenced else None
             media = urljoin(url, segment.uri)
             if key is not None:
-                if self.last is not None and key <= self.last and (
-                        playlist.discontinuity_sequence is not None or key[1] <= self.last[1]):
+                if (
+                    self.last is not None
+                    and key <= self.last
+                    and (playlist.discontinuity_sequence is not None or key[1] <= self.last[1])
+                ):
                     continue
             elif self.urls.get(media) == epoch:
                 continue
@@ -138,8 +141,15 @@ class _Progress:
 
 
 def _remux(self, tmpfilename, filename):
-    return remux(tmpfilename, filename, ffmpeg=FFMPEG_PATH, timeout=FFMPEG_REMUX_TIMEOUT,
-                 logger=self.logger, segment_time=SEGMENT_TIME, debug=DEBUG)
+    return remux(
+        tmpfilename,
+        filename,
+        ffmpeg=FFMPEG_PATH,
+        timeout=FFMPEG_REMUX_TIMEOUT,
+        logger=self.logger,
+        segment_time=SEGMENT_TIME,
+        debug=DEBUG,
+    )
 
 
 def getVideoNativeHLS(self, url, filename, m3u_processor=None):
@@ -201,8 +211,15 @@ def getVideoNativeHLS(self, url, filename, m3u_processor=None):
                         # append a partial segment to the output twice.
                         header = b''
                         if init and init != last_init:
-                            header = fetch(session, init, headers=self.headers, cookies=self.cookies,
-                                           policy=segment_policy, cancel=cancel, logger=self.logger)
+                            header = fetch(
+                                session,
+                                init,
+                                headers=self.headers,
+                                cookies=self.cookies,
+                                policy=segment_policy,
+                                cancel=cancel,
+                                logger=self.logger,
+                            )
                         body = fetch(
                             session,
                             chunk_url,

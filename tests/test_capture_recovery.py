@@ -42,22 +42,54 @@ def video(bot, monkeypatch):
         pytest.skip('requires ffmpeg and ffprobe')
     monkeypatch.setattr(bot_module, 'FFMPEG_PATH', FFMPEG)
     path = Path(bot.outputFolder) / 'show.mp4'
-    subprocess.run([FFMPEG, '-v', 'error', '-f', 'lavfi', '-i', 'testsrc2=size=160x120:rate=15:duration=4',
-                    '-c:v', 'libx264', '-g', '15', '-bf', '0', str(path)], check=True)
+    subprocess.run(
+        [
+            FFMPEG,
+            '-v',
+            'error',
+            '-f',
+            'lavfi',
+            '-i',
+            'testsrc2=size=160x120:rate=15:duration=4',
+            '-c:v',
+            'libx264',
+            '-g',
+            '15',
+            '-bf',
+            '0',
+            str(path),
+        ],
+        check=True,
+    )
     return path
 
 
 def frames(path):
-    return int(subprocess.check_output([FFPROBE, '-v', 'error', '-count_frames', '-show_entries',
-                                        'stream=nb_read_frames', '-of', 'csv=p=0', str(path)]))
+    return int(
+        subprocess.check_output(
+            [
+                FFPROBE,
+                '-v',
+                'error',
+                '-count_frames',
+                '-show_entries',
+                'stream=nb_read_frames',
+                '-of',
+                'csv=p=0',
+                str(path),
+            ]
+        )
+    )
 
 
 def test_torn_fragment_recovers_only_complete_video(bot, video):
     capture = video.with_name('partial.capture.mp4')
-    subprocess.run([FFMPEG, '-v', 'error', '-i', video, '-c', 'copy', '-movflags', '+frag_keyframe', capture], check=True)
+    subprocess.run(
+        [FFMPEG, '-v', 'error', '-i', video, '-c', 'copy', '-movflags', '+frag_keyframe', capture], check=True
+    )
     data = capture.read_bytes()
     last = data.rindex(b'moof') - 4
-    torn = data[:(last + len(data)) // 2]
+    torn = data[: (last + len(data)) // 2]
     capture.write_bytes(torn)
     bot.recoverOrphanedRecordings()
     assert frames(video.with_name('partial.mp4')) == 45
@@ -66,10 +98,12 @@ def test_torn_fragment_recovers_only_complete_video(bot, video):
 
 def test_late_corruption_preserves_both_inputs(bot, video):
     part = video.with_name('show.part1.mp4')
-    packet = json.loads(subprocess.check_output([FFPROBE, '-v', 'error', '-show_packets', '-of', 'json', video]))['packets'][45]
+    packet = json.loads(subprocess.check_output([FFPROBE, '-v', 'error', '-show_packets', '-of', 'json', video]))[
+        'packets'
+    ][45]
     original = video.read_bytes()
     pos, size = int(packet['pos']), int(packet['size'])
-    damaged = original[:pos + 5] + b'\xff' * (size - 5) + original[pos + size:]
+    damaged = original[: pos + 5] + b'\xff' * (size - 5) + original[pos + size :]
     part.write_bytes(damaged)
     assert bot._isReadablePart(str(part))
     bot.recoverOrphanedRecordings()
