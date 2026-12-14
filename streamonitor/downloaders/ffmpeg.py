@@ -8,8 +8,17 @@ from threading import Thread
 
 import requests.cookies
 
-from parameters import CONTAINER, DEBUG, FFMPEG_PATH, FFMPEG_READRATE, FFMPEG_STALL_TIMEOUT, SEGMENT_TIME
+from parameters import (
+    CONTAINER,
+    DEBUG,
+    FFMPEG_PATH,
+    FFMPEG_READRATE,
+    FFMPEG_REMUX_TIMEOUT,
+    FFMPEG_STALL_TIMEOUT,
+    SEGMENT_TIME,
+)
 from streamonitor.downloaders.process import child_process_options
+from streamonitor.downloaders.recording import remux
 
 
 def _buildInputArgs(url):
@@ -44,7 +53,7 @@ def _stopProcess(process, stop_lock, timeout=10):
 
 def getVideoFfmpeg(self, url, filename):
     is_local_playlist = isinstance(url, os.PathLike)
-    cmd = [FFMPEG_PATH]
+    cmd = [FFMPEG_PATH, '-n', '-fflags', '+discardcorrupt+genpts']
 
     # HTTP protocol options are rejected by ffmpeg when the input is a local
     # playlist. Chaturbate's chunklists only need the session token embedded in
@@ -85,19 +94,16 @@ def getVideoFfmpeg(self, url, filename):
     cmd.extend(input_args)
     cmd.extend(['-c:a', 'copy', '-c:v', 'copy'])
 
-    suffix = ''
-    if hasattr(self, 'filename_extra_suffix'):
-        suffix = self.filename_extra_suffix
-
     output_path = None
     segment_glob = None
     if SEGMENT_TIME is not None:
-        username = filename.rsplit('-', maxsplit=2)[0]
+        stem = os.path.splitext(filename)[0]
         # Segment mode writes files ffmpeg names itself.  Track their aggregate
         # size so the stall watchdog still works when there is no single
         # output_path.  The recording folder can contain glob metacharacters
         # (for example "name [site]"), so escape the pattern.
-        segment_glob = glob.escape(username) + '-*' + glob.escape(suffix) + '.' + CONTAINER
+        extension = 'capture.mp4' if CONTAINER == 'mp4' else CONTAINER
+        segment_glob = glob.escape(stem) + '_*.' + extension
         cmd.extend(
             [
                 '-f',
@@ -106,13 +112,12 @@ def getVideoFfmpeg(self, url, filename):
                 '1',
                 '-segment_time',
                 str(SEGMENT_TIME),
-                '-strftime',
-                '1',
-                f'{username}-%Y%m%d-%H%M%S{suffix}.{CONTAINER}',
+                *(['-segment_format_options', 'movflags=+frag_keyframe'] if CONTAINER == 'mp4' else []),
+                f'{stem}_%05d.{extension}',
             ]
         )
     else:
-        output_path = os.path.splitext(filename)[0] + suffix + '.' + CONTAINER
+        output_path = filename
         # A recording can be interrupted and resumed, so every output file has
         # to stay readable on its own. Fragmented mp4 keeps the index in front
         # of every fragment, unlike a regular mp4 that is unplayable when
@@ -124,6 +129,7 @@ def getVideoFfmpeg(self, url, filename):
         # interrupted recordings playable and leaves the automatic
         # aac_adtstoasc filter enabled.
         if CONTAINER == 'mp4':
+            output_path = os.path.splitext(filename)[0] + '.capture.mp4'
             cmd.extend(['-movflags', '+frag_keyframe'])
         cmd.extend([output_path])
 
@@ -138,8 +144,6 @@ def getVideoFfmpeg(self, url, filename):
     stop_lock = threading.Lock()
     error = False
     stalled = False
-
-    segment_baseline: dict[str, int] = {}
 
     def segmentFiles():
         if not segment_glob:
@@ -159,13 +163,7 @@ def getVideoFfmpeg(self, url, filename):
                 return os.path.getsize(output_path)
             except OSError:
                 return 0
-        # Aggregate progress for segmented output: new files count fully and
-        # files that existed before ffmpeg started only count their growth.
-        total = 0
-        for path, size in segmentFiles():
-            baseline = segment_baseline.get(path)
-            total += size if baseline is None else max(0, size - baseline)
-        return total
+        return sum(size for _, size in segmentFiles())
 
     def watch(process):
         nonlocal stalled
@@ -192,16 +190,14 @@ def getVideoFfmpeg(self, url, filename):
 
     def execute():
         nonlocal error
-        if segment_glob:
-            # Snapshot existing segments before ffmpeg starts so a previous
-            # show cannot hide a stalled current one.
-            segment_baseline.update(dict(segmentFiles()))
+        log = None
         try:
-            stderr = open(filename + '.stderr.log', 'w+') if DEBUG else subprocess.DEVNULL
+            if DEBUG:
+                log = open(filename + '.stderr.log', 'w+')
             process = subprocess.Popen(
                 args=cmd,
                 stdin=subprocess.PIPE,
-                stderr=stderr,
+                stderr=log or subprocess.DEVNULL,
                 stdout=subprocess.DEVNULL,
                 **child_process_options(),
             )
@@ -214,6 +210,9 @@ def getVideoFfmpeg(self, url, filename):
                 self.logger.error("Got OSError, errno: " + str(e.errno))
                 error = True
                 return
+        finally:
+            if log:
+                log.close()
 
         # Single-file output uses its size; segmented output uses the
         # aggregate size of the files ffmpeg creates.
@@ -233,16 +232,20 @@ def getVideoFfmpeg(self, url, filename):
             error = True
             return
 
-        if process.returncode and process.returncode != 0 and process.returncode != 255:
+        if process.returncode not in (0, 255):
             self.logger.error('The process exited with an error. Return code: ' + str(process.returncode))
             error = True
             return
 
     try:
-        thread = Thread(target=execute)
-        thread.start()
-        self.stopDownload = lambda: stopping.pls_stop()
-        thread.join()
+        self.stopDownload = stopping.pls_stop
+        if (output_path and os.path.exists(output_path)) or (segment_glob and segmentFiles()):
+            self.logger.error('Recording destination already exists; refusing to overwrite it')
+            return False
+        if getattr(self, 'running', True):
+            execute()
+        else:
+            return False
     finally:
         self.stopDownload = None
         if local_playlist:
@@ -250,4 +253,27 @@ def getVideoFfmpeg(self, url, filename):
                 os.unlink(local_playlist)
             except OSError:
                 pass
+    if output_path is not None:
+        if not os.path.isfile(output_path):
+            return False
+        if not os.path.getsize(output_path):
+            os.unlink(output_path)
+            return False
+        if output_path != filename:
+            saved = remux(output_path, filename, ffmpeg=FFMPEG_PATH, timeout=FFMPEG_REMUX_TIMEOUT,
+                          logger=self.logger, debug=DEBUG)
+            return saved and not error
+    else:
+        segments = segmentFiles()
+        if not segments:
+            return False
+        for path, size in segments:
+            if not size:
+                os.unlink(path)
+                error = True
+            elif CONTAINER == 'mp4':
+                target = path.removesuffix('.capture.mp4') + '.mp4'
+                if not remux(path, target, ffmpeg=FFMPEG_PATH, timeout=FFMPEG_REMUX_TIMEOUT,
+                             logger=self.logger, debug=DEBUG):
+                    error = True
     return not error

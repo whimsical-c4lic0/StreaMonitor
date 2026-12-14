@@ -54,7 +54,7 @@ def makeBot(tmp_path, monkeypatch):
     return bot
 
 
-def writeVideo(path, seconds=1):
+def writeVideo(path, seconds=1, size='160x120'):
     subprocess.run(
         [
             FFMPEG,
@@ -65,7 +65,7 @@ def writeVideo(path, seconds=1):
             "-f",
             "lavfi",
             "-i",
-            f"testsrc=size=160x120:rate=15:duration={seconds}",
+            f"testsrc=size={size}:rate=15:duration={seconds}",
             "-f",
             "lavfi",
             "-i",
@@ -208,6 +208,18 @@ def testFinalizeMergesFragmentedParts(tmp_path, monkeypatch):
     assert probeDuration(base) == pytest.approx(2.0, abs=0.5)
 
 
+@pytest.mark.skipif(not FFMPEG or not FFPROBE, reason='requires FFmpeg and ffprobe')
+def testFinalizeKeepsIncompatibleParts(tmp_path, monkeypatch):
+    bot = makeBot(tmp_path, monkeypatch)
+    monkeypatch.setattr(bot_module, 'SEGMENT_TIME', None)
+    first, second = bot.nextRecordingFilename(), bot.nextRecordingFilename()
+    writeVideo(first)
+    writeVideo(second, size='320x240')
+    bot.finalizeRecording()
+    assert probeDuration(first) == pytest.approx(1, abs=0.1)
+    assert probeDuration(second) == pytest.approx(1, abs=0.1)
+
+
 def testFinalizeKeepsDamagedPart(tmp_path, monkeypatch):
     if not FFMPEG:
         pytest.skip("ffmpeg is required")
@@ -280,7 +292,8 @@ def makeFakeFfmpeg(tmp_path, body):
 
 def testWatchdogStopsStalledRecording(tmp_path, monkeypatch):
     output = tmp_path / "tester-20260101-000000.mp4"
-    fake = makeFakeFfmpeg(tmp_path, f"echo x > '{output}'; sleep 30")
+    capture = output.with_suffix('.capture.mp4')
+    fake = makeFakeFfmpeg(tmp_path, f"[ \"$1\" = -nostdin ] && exit 1\necho x > '{capture}'; sleep 30")
     monkeypatch.setattr(ffmpeg_module, "FFMPEG_PATH", fake)
     monkeypatch.setattr(ffmpeg_module, "FFMPEG_READRATE", 0)
     monkeypatch.setattr(ffmpeg_module, "FFMPEG_STALL_TIMEOUT", 2)
@@ -296,7 +309,11 @@ def testWatchdogStopsStalledRecording(tmp_path, monkeypatch):
 
 def testWatchdogLeavesGrowingRecordingAlone(tmp_path, monkeypatch):
     output = tmp_path / "tester-20260101-000000.mp4"
-    fake = makeFakeFfmpeg(tmp_path, f"for i in 1 2 3 4 5 6 7 8; do echo x >> '{output}'; sleep 0.3; done")
+    capture = output.with_suffix('.capture.mp4')
+    fake = makeFakeFfmpeg(tmp_path, f'''for out in "$@"; do :; done
+if [ "$1" = -nostdin ]; then cp '{capture}' "$out"; exit $?; fi
+for i in 1 2 3 4 5 6 7 8; do echo x >> '{capture}'; sleep 0.3; done''')
+    monkeypatch.setattr('streamonitor.downloaders.recording.probe_media', lambda *_: True)
     monkeypatch.setattr(ffmpeg_module, "FFMPEG_PATH", fake)
     monkeypatch.setattr(ffmpeg_module, "FFMPEG_READRATE", 0)
     monkeypatch.setattr(ffmpeg_module, "FFMPEG_STALL_TIMEOUT", 2)
@@ -309,7 +326,8 @@ def testWatchdogLeavesGrowingRecordingAlone(tmp_path, monkeypatch):
 
 
 def testWatchdogStopsStalledSegmentedRecording(tmp_path, monkeypatch):
-    segment = tmp_path / "tester-20260101-000000.mp4"
+    monkeypatch.setattr(ffmpeg_module, 'CONTAINER', 'mkv')
+    segment = tmp_path / "tester-20260101-000000_00000.mkv"
     fake = makeFakeFfmpeg(tmp_path, f"echo x > '{segment}'; sleep 30")
     monkeypatch.setattr(ffmpeg_module, "FFMPEG_PATH", fake)
     monkeypatch.setattr(ffmpeg_module, "FFMPEG_READRATE", 0)
@@ -326,7 +344,8 @@ def testWatchdogStopsStalledSegmentedRecording(tmp_path, monkeypatch):
 
 
 def testWatchdogLeavesGrowingSegmentedRecordingAlone(tmp_path, monkeypatch):
-    segment = tmp_path / "tester-20260101-000000.mp4"
+    monkeypatch.setattr(ffmpeg_module, 'CONTAINER', 'mkv')
+    segment = tmp_path / "tester-20260101-000000_00000.mkv"
     fake = makeFakeFfmpeg(tmp_path, f"for i in 1 2 3 4 5 6 7 8; do echo x >> '{segment}'; sleep 0.3; done")
     monkeypatch.setattr(ffmpeg_module, "FFMPEG_PATH", fake)
     monkeypatch.setattr(ffmpeg_module, "FFMPEG_READRATE", 0)
@@ -450,6 +469,44 @@ def writeTs(path, seconds=1):
     )
 
 
+@pytest.mark.skipif(not FFMPEG or not FFPROBE, reason='requires FFmpeg and ffprobe')
+@pytest.mark.parametrize('segment_time', [None, 1])
+def testCapturePublishesSeekableMp4(tmp_path, monkeypatch, segment_time):
+    monkeypatch.setattr(ffmpeg_module, 'FFMPEG_PATH', FFMPEG)
+    monkeypatch.setattr(ffmpeg_module, 'FFMPEG_READRATE', 0)
+    monkeypatch.setattr(ffmpeg_module, 'SEGMENT_TIME', segment_time)
+    monkeypatch.setattr(ffmpeg_module, 'CONTAINER', 'mp4')
+    playlist = tmp_path / 'live.m3u8'
+    subprocess.run([FFMPEG, '-v', 'error', '-f', 'lavfi', '-i', 'testsrc=size=160x120:rate=15',
+                    '-f', 'lavfi', '-i', 'sine=frequency=440', '-t', '3', '-c:v', 'libx264',
+                    '-g', '15', '-c:a', 'aac', '-f', 'hls', '-hls_time', '1', str(playlist)], check=True)
+    output = tmp_path / 'show.mp4'
+    assert getVideoFfmpeg(FakeBot(), playlist, str(output))
+    outputs = sorted(tmp_path.glob('show*.mp4'))
+    assert len(outputs) == (3 if segment_time else 1)
+    assert not list(tmp_path.glob('*.capture.mp4'))
+    assert sum(probeDuration(path) for path in outputs) == pytest.approx(3, abs=0.5)
+    for path in outputs:
+        data = path.read_bytes()
+        assert b'moof' not in data and data.index(b'moov') < data.index(b'mdat')
+        subprocess.run([FFMPEG, '-v', 'error', '-xerror', '-i', str(path), '-map', '0:v', '-map', '0:a',
+                        '-f', 'null', '-'], check=True)
+
+
+def testRecoveryDoesNotSkipUnresolvedCapture(tmp_path, monkeypatch):
+    bot, folder = makeRecoveryBot(tmp_path, monkeypatch, 'mp4')
+    capture = folder / 'show.capture.mp4'
+    part = folder / 'show.part1.mp4'
+    capture.write_bytes(b'truncated')
+    part.write_bytes(b'later media')
+    monkeypatch.setattr(bot, '_isReadablePart', lambda _: True)
+    bot.recoverOrphanedRecordings()
+    assert capture.read_bytes() == b'truncated'
+    assert part.read_bytes() == b'later media'
+    assert not (folder / 'show.mp4').exists()
+    assert not list(folder.glob('.streamonitor-*'))
+
+
 def testRecoveryMergesOrphanedPartsOnStartup(tmp_path, monkeypatch):
     if not FFMPEG or not FFPROBE:
         pytest.skip("ffmpeg and ffprobe are required")
@@ -530,6 +587,7 @@ def testRecoveryRemuxesTempIntoRecordingName(tmp_path, monkeypatch):
         'cp "$in" "$out"',
     )
     monkeypatch.setattr(bot_module, "FFMPEG_PATH", fake)
+    monkeypatch.setattr('streamonitor.downloaders.recording.probe_media', lambda *_: True)
 
     temp = folder / "tester-20260101-000000.tmp.ts"
     temp.write_bytes(b"raw-ts-bytes")
@@ -548,7 +606,8 @@ def testRecoveryMergesInterruptedTempPartIntoShow(tmp_path, monkeypatch):
     bot, folder = makeRecoveryBot(tmp_path, monkeypatch)
     base = folder / "tester-20260101-000000.mkv"
     temp = folder / "tester-20260101-000000.part1.tmp.ts"
-    writeVideo(str(base), 1)
+    first = folder / 'tester-20260101-000000.tmp.ts'
+    writeTs(first, seconds=1)
     writeTs(temp, seconds=1)
 
     bot.recoverOrphanedRecordings()

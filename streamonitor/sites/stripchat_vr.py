@@ -24,13 +24,18 @@ class StripChatVR(StripChat):
         if not VR_FORMAT_SUFFIX:
             return ''
 
-        vr_cam_settings = self.lastInfo.get('broadcastSettings', {}).get('vrCameraSettings', {})
+        settings = self.lastInfo.get('broadcastSettings')
+        if not isinstance(settings, dict):
+            return ''
+        vr_cam_settings = settings.get('vrCameraSettings')
         if not isinstance(vr_cam_settings, dict):
             return ''
 
-        vr_packing = vr_cam_settings["stereoPacking"]
-        vr_frame_format = self.vr_frame_format_map[vr_cam_settings["frameFormat"]]
-        vr_angle = vr_cam_settings["horizontalAngle"]
+        vr_packing = vr_cam_settings.get('stereoPacking')
+        vr_frame_format = self.vr_frame_format_map.get(str(vr_cam_settings.get('frameFormat')))
+        vr_angle = vr_cam_settings.get('horizontalAngle')
+        if not vr_packing or not vr_frame_format or not vr_angle:
+            return ''
         vr_suffix = f'_{vr_packing}_{vr_frame_format}{vr_angle}'
         return vr_suffix
 

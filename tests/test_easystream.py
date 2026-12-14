@@ -289,6 +289,7 @@ def test_select_layer_integer_labels_use_the_short_side():
 
 
 def test_finalize_recording_writes_container_and_removes_source(tmp_path, monkeypatch):
+    monkeypatch.setattr('streamonitor.downloaders.recording.probe_media', lambda *_: True)
     ffmpeg = write_fake_ffmpeg(tmp_path / "ffmpeg")
     source = tmp_path / "source.mp4"
     source.write_bytes(b"\0" * 4096)
@@ -730,7 +731,7 @@ def test_finalize_segments_ignores_other_recordings(tmp_path, monkeypatch):
         (tmp_path / "other_00000.mp4").write_bytes(b"x" * 4096)
         return SimpleNamespace(returncode=0, timed_out=False, stdout=b"", stderr=b"")
 
-    monkeypatch.setattr(easystream, "run_bounded", remux)
+    monkeypatch.setattr("streamonitor.downloaders.recording.run_bounded", remux)
     assert not finalize_recording(str(source), str(tmp_path / "show.mp4"))
     assert source.exists()
 
@@ -748,15 +749,18 @@ def test_normal_recording_end_is_not_an_error(tmp_path, monkeypatch, caplog, rea
 
 @pytest.mark.parametrize("name,suffix", [("show", "_extra"), ("show[1]", "_[extra]")])
 def test_finalize_segments_match_literal_recording_identity(tmp_path, monkeypatch, name, suffix):
+    monkeypatch.setattr('streamonitor.downloaders.recording.probe_media', lambda *_: True)
     source = tmp_path / "source.mp4"
     source.write_bytes(b"x" * 4096)
     monkeypatch.setattr(parameters, "SEGMENT_TIME", 10)
     monkeypatch.setattr(easystream, "CONTAINER", "mp4")
 
     def remux(*args, **kwargs):
-        (tmp_path / f"{name}_00000{suffix}.mp4").write_bytes(b"x" * 4096)
+        with open(args[0][-1] % 0, "wb") as output:
+            output.write(b"x" * 4096)
         return SimpleNamespace(returncode=0, timed_out=False, stdout=b"", stderr=b"")
 
-    monkeypatch.setattr(easystream, "run_bounded", remux)
+    monkeypatch.setattr("streamonitor.downloaders.recording.run_bounded", remux)
     assert finalize_recording(str(source), str(tmp_path / f"{name}.mp4"), suffix=suffix)
+    assert (tmp_path / f"{name}_00000{suffix}.mp4").exists()
     assert not source.exists()

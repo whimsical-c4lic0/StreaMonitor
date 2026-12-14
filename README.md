@@ -134,7 +134,13 @@ Override the file locations with `STRMNTR_ENV_FILE` and `STRMNTR_CONFIG`.
 `config.json` is created automatically on first run and is ignored by git, so
 it never ends up in a commit.
 
-If a recording is interrupted (network error, stalled ffmpeg, expired stream URL), the next attempt continues in a part file and the parts are merged into a single video when the show ends. `STRMNTR_FFMPEG_STALL_TIMEOUT` (default `45` seconds, `0` disables it) stops ffmpeg when it stops producing output so the recording can resume. If the process is killed before the merge, the leftover `.partN` files and the raw HLS download (`<show>.tmp.ts`) are finished the next time the streamer starts, so nothing has to be cleaned up by hand.
+When a stream disconnects, the next attempt continues in a `.partN` file. Compatible parts are merged when the show ends. `STRMNTR_FFMPEG_STALL_TIMEOUT` (default `45` seconds, `0` disables it) stops FFmpeg when it stops producing output so recording can resume.
+
+For MP4 recordings, FFmpeg writes crash-recoverable `.capture.mp4` files while live. After capture, it rebuilds the MP4 index without re-encoding. With `STRMNTR_SEGMENT_TIME` enabled, files use numbered suffixes such as `_00000.mp4`. Keep enough free space for a second copy during finalization and merging.
+
+The next time the streamer starts, the monitor resumes interrupted file publication, retries unfinished captures (`.capture.mp4`, `.tmp.ts`, `.tmp.mp4`, `.agora.mp4`, `.easystream.mp4`) and merges compatible parts. If the last MP4 fragment is incomplete, it tries to save the complete playable prefix and keeps the original. Merged videos are decoded before the originals are removed. If validation fails, times out (`STRMNTR_FFMPEG_REMUX_TIMEOUT`, default 900 seconds), or an output already exists, check the log before deleting retained files.
+
+Each streamer folder has a persistent `.streamonitor.lock` file. The operating system releases the lock when the monitor closes. Leave `.streamonitor-*` staging directories in place so the monitor can finish interrupted operations on restart.
 
 You also have to add decryption keys yourself for StripChat in the
 `stripchat_mouflon_keys.json` file. This file is ignored by git; override its

@@ -16,7 +16,6 @@ from __future__ import annotations
 import glob
 import os
 import random
-import subprocess
 import threading
 import time
 from dataclasses import dataclass
@@ -26,7 +25,7 @@ import parameters
 from parameters import CONTAINER, DEBUG, FFMPEG_PATH
 from streamonitor.downloaders.easystream_backend import EasyStreamBackend, EasyStreamBackendUnavailable
 from streamonitor.downloaders.easystream_protocol import EasyStreamCredentials, EasyStreamTarget
-from streamonitor.downloaders.process import format_failure, run_bounded
+from streamonitor.downloaders.recording import remux
 
 _MIN_PLAYABLE_SIZE = 1024
 
@@ -111,102 +110,11 @@ def _segment_prefix(filename: str, suffix: str = "") -> tuple[str, str]:
     return folder, f"{stem}_%05d{suffix}.{CONTAINER}"
 
 
-def _write_debug_log(path: str, data) -> None:
-    if not data:
-        return
-    try:
-        with open(path, "wb") as log:
-            log.write(data)
-    except OSError:
-        pass
-
-
 def finalize_recording(source: str, filename: str, logger=None, suffix: str = "") -> bool:
-    """Remux one EasyStream part into the configured container.
-
-    ``source`` is kept when finalization fails so a recoverable recording is
-    not thrown away.  It is removed only after a playable output exists.
-    """
-    if not source or not os.path.isfile(source) or os.path.getsize(source) <= 0:
-        if logger is not None:
-            logger.warning("EasyStream recording produced no media")
-        return False
-
-    os.makedirs(os.path.dirname(os.path.abspath(filename)), exist_ok=True)
-    folder, segment_pattern = _segment_prefix(filename, suffix)
-    cmd = [FFMPEG_PATH, "-y", "-i", source, "-c", "copy"]
-
-    before: set[str] = set()
-    segment_glob = os.path.join(
-        glob.escape(folder),
-        glob.escape(os.path.splitext(os.path.basename(filename))[0])
-        + "_"
-        + "[0-9]" * 5
-        + glob.escape(suffix + "." + CONTAINER),
-    )
-    if parameters.SEGMENT_TIME is not None:
-        before = set(glob.glob(segment_glob))
-        cmd.extend(
-            [
-                "-f",
-                "segment",
-                "-reset_timestamps",
-                "1",
-                "-segment_time",
-                str(parameters.SEGMENT_TIME),
-                os.path.join(folder, segment_pattern),
-            ]
-        )
-        output_path = None
-    else:
-        output_path = os.path.splitext(filename)[0] + "." + CONTAINER
-        cmd.append(output_path)
-
-    try:
-        result = run_bounded(
-            cmd,
-            timeout=parameters.FFMPEG_REMUX_TIMEOUT,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.PIPE,
-        )
-    except OSError as error:
-        if logger is not None:
-            logger.error(f"Failed to run ffmpeg: {error}")
-        return False
-
-    if DEBUG:
-        _write_debug_log(filename + ".postprocess_stderr.log", result.stderr)
-        _write_debug_log(filename + ".postprocess_stdout.log", result.stdout)
-
-    if result.timed_out:
-        if logger is not None:
-            logger.error(
-                f"ffmpeg timed out after {parameters.FFMPEG_REMUX_TIMEOUT}s finalizing the EasyStream recording"
-            )
-        return False
-    if result.returncode != 0:
-        if logger is not None:
-            logger.error(f"ffmpeg could not finalize the EasyStream recording ({format_failure(result)})")
-        return False
-
-    if output_path is not None:
-        produced = [output_path] if os.path.isfile(output_path) else []
-    else:
-        after = set(glob.glob(segment_glob))
-        produced = [path for path in after - before if os.path.isfile(path)]
-    produced = [path for path in produced if os.path.getsize(path) >= _MIN_PLAYABLE_SIZE]
-    if not produced:
-        if logger is not None:
-            logger.error("ffmpeg produced no playable EasyStream recording")
-        return False
-
-    try:
-        os.unlink(source)
-    except OSError:
-        pass
-    if logger is not None:
-        logger.info(f"EasyStream recording saved: {', '.join(sorted(produced))}")
-    return True
+    target = os.path.splitext(filename)[0] + '.' + CONTAINER
+    return remux(source, target, ffmpeg=FFMPEG_PATH, timeout=parameters.FFMPEG_REMUX_TIMEOUT,
+                 logger=logger, segment_time=parameters.SEGMENT_TIME, minimum_size=_MIN_PLAYABLE_SIZE,
+                 segment_pattern=_segment_prefix(filename, suffix)[1], debug=DEBUG)
 
 
 # Worker reasons that mean the show is over or the format is unsupported.  A
@@ -289,8 +197,11 @@ class EasyStreamDownloader:
         stream = self.stream
         restarts = 0
         try:
-            while not self._stopped.is_set():
-                part_filename = _part_filename(filename, part + 1)
+            while not self._stopped.is_set() and getattr(self.bot, 'running', True):
+                if part and getattr(self.bot, 'recording_base', None):
+                    part_filename = self.bot.nextRecordingFilename()
+                else:
+                    part_filename = _part_filename(filename, part + 1)
                 success, restart = self._record_part(stream, part_filename)
                 self._success.append(success)
                 if restart is None:
@@ -494,7 +405,6 @@ class EasyStreamDownloader:
             source,
             filename,
             self.bot.logger,
-            suffix=getattr(self.bot, "filename_extra_suffix", ""),
         )
         if not success and failed:
             self._log("error", "EasyStream recording failed and could not be finalized")
@@ -547,7 +457,7 @@ class EasyStreamDownloader:
         if os.path.isfile(temp) and os.path.getsize(temp) > 0:
             return temp
         base = os.path.splitext(temp)[0]
-        candidates = [path for path in glob.glob(base + "*.mp4") if os.path.isfile(path) and os.path.getsize(path) > 0]
+        candidates = [path for path in glob.glob(glob.escape(base) + "*.mp4") if os.path.isfile(path) and os.path.getsize(path) > 0]
         if not candidates:
             return None
         return max(candidates, key=os.path.getmtime)

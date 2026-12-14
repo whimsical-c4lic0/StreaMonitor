@@ -235,6 +235,7 @@ def test_merge_timeout_keeps_all_parts(tmp_path, monkeypatch):
     monkeypatch.setattr(bot_module, "FFMPEG_REMUX_TIMEOUT", 0.2)
     bot = make_bot()
     monkeypatch.setattr(bot, "_isReadablePart", lambda path: True)
+    monkeypatch.setattr(bot_module, 'probe_media', lambda *_: ([{'codec_type': 'video'}], [1]))
 
     base = tmp_path / "show.mp4"
     part = tmp_path / "show.part1.mp4"

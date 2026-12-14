@@ -274,7 +274,7 @@ def test_finalize_remuxes_and_segments(tmp_path, monkeypatch):
     shutil.copy(sample, source)
     output = tmp_path / "segmented.mp4"
     assert agora.finalize_recording(str(source), str(output))
-    assert list(tmp_path.glob("segmented-*.mp4"))
+    assert (tmp_path / "segmented_00000.mp4").exists()
     assert not source.exists()
 
     original_container = agora.CONTAINER
@@ -305,7 +305,7 @@ def test_finalize_rejects_a_header_only_output(tmp_path, monkeypatch):
             produced.write(b"x" * 214)
         return Result()
 
-    monkeypatch.setattr(agora.subprocess, "run", fake_run)
+    monkeypatch.setattr(subprocess, "run", fake_run)
     assert agora.finalize_recording(str(source), str(output)) is False
     assert source.exists()
 

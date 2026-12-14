@@ -168,10 +168,8 @@ def _find_public_bot(site_cls, candidates: list[LiveCandidate]):
 
 
 def _stop_download(bot, thread: Thread, timeout: float = 90.0) -> bool:
+    bot.stop(None, None)
     if thread.is_alive():
-        stop = getattr(bot, "stopDownload", None)
-        if stop:
-            stop()
         thread.join(timeout)
     if thread.is_alive():
         stop = getattr(bot, "stopDownload", None)
@@ -239,6 +237,8 @@ def _record(bot, url, output_file: Path, seconds: int, baseline: set[Path]) -> _
 
     folder = Path(bot.outputFolder)
     thread = Thread(target=run, name=f"e2e-record-{bot.siteslug}", daemon=True)
+    # Enable capture for each attempt without starting the monitor's polling thread.
+    bot.restart()
     thread.start()
 
     descriptor = isinstance(url, (AgoraStream, EasyStreamStream))
