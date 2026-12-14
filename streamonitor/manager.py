@@ -73,7 +73,7 @@ class Manager(Thread):
         if not streamer:
             return "Streamer not found"
         try:
-            streamer.stop(None, None)
+            streamer.stop(None, None, thread_too=True)
             streamer.logger.handlers = []
             self.streamers.remove(streamer)
             self.saveConfig()

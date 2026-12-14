@@ -31,6 +31,8 @@ from parameters import (
 )
 from streamonitor.downloaders.ffmpeg import getVideoFfmpeg
 from streamonitor.downloaders.process import format_failure, run_bounded
+from streamonitor.downloaders.publication import publish, recording_lock, resume_publications, staging
+from streamonitor.downloaders.recording import decodes, probe_media, remux
 from streamonitor.enums import COUNTRIES, GENDER_DATA, Gender, Status
 from streamonitor.models import VideoData
 
@@ -141,9 +143,10 @@ class Bot(Thread):
     def stop(self, a, b, thread_too=False):
         if self.running:
             self.log("Stopping...")
-            if self.stopDownload:
-                self.stopDownload()
             self.running = False
+            stop = self.stopDownload
+            if stop:
+                stop()
         if thread_too:
             self.quitting = True
 
@@ -197,7 +200,7 @@ class Bot(Thread):
         if os.path.isdir(videos_folder):
             try:
                 for file in os.scandir(videos_folder):
-                    if file.is_dir():
+                    if file.is_dir() or self._TEMP_PATTERN.search(file.name) or '.merged.' in file.name:
                         continue
                     if os.path.splitext(file.name)[1][1:] not in ['mp4', 'mkv', 'webm', 'mov', 'avi', 'wmv']:
                         continue
@@ -215,16 +218,26 @@ class Bot(Thread):
         Consecutive attempts for the same show write part files so the
         recording can be resumed without creating several separate videos.
         """
-        if SEGMENT_TIME is not None:
-            # ffmpeg writes the segment files itself. Resuming would restart
-            # the segment counter, so every attempt keeps its own name.
-            return self.genOutFilename()
-        if self.recording_base and self.recording_parts:
+        if SEGMENT_TIME is None and self.recording_base and self.recording_parts:
             stem, ext = os.path.splitext(self.recording_base)
             filename = f'{stem}.part{len(self.recording_parts)}{ext}'
             self.recording_parts.append(filename)
             return filename
-        self.recording_base = self.genOutFilename()
+        stem, ext = os.path.splitext(self.genOutFilename())
+        stem += getattr(self, 'filename_extra_suffix', '')
+        # A fast reconnect or restart can occur within the same timestamp.
+        folder, name = os.path.split(stem)
+        if folder and os.path.isdir(folder):
+            names = os.listdir(folder)
+            candidate = name
+            index = 1
+            while any(item.startswith((candidate + '.', candidate + '_')) for item in names):
+                candidate = f'{name}-{index}'
+                index += 1
+            stem = os.path.join(folder, candidate)
+        if SEGMENT_TIME is not None:
+            return stem + ext
+        self.recording_base = stem + ext
         self.recording_parts = [self.recording_base]
         return self.recording_base
 
@@ -245,9 +258,8 @@ class Bot(Thread):
                 stderr=subprocess.PIPE,
             )
         except OSError as e:
-            # Let the merge itself report a missing ffmpeg.
             self.logger.warning(e)
-            return True
+            return False
         if result.timed_out:
             self.logger.warning(
                 f'Timed out probing {os.path.basename(path)} after {FFMPEG_PROBE_TIMEOUT}s; '
@@ -258,6 +270,7 @@ class Bot(Thread):
 
     def finalizeRecording(self):
         """Merge the parts of the current show into a single video file."""
+        self._hls_history = None
         base = self.recording_base
         parts = self.recording_parts
         self.recording_base = None
@@ -274,12 +287,20 @@ class Bot(Thread):
         """
         existing = []
         for part in parts:
+            # A failed remux may have left a missing part in the middle.
+            # Preserve the order until startup recovery can fill that gap.
+            stem = os.path.splitext(part)[0]
+            if any(os.path.exists(stem + suffix) for suffix in self._TEMP_SUFFIXES):
+                return
             try:
                 if os.path.getsize(part) > 0:
                     existing.append(part)
                     continue
-            except OSError:
-                pass
+            except FileNotFoundError:
+                continue
+            except OSError as exc:
+                self.logger.warning(exc)
+                return
             # Attempts that never wrote media (e.g. a refused stream URL)
             # leave empty files behind.
             try:
@@ -293,9 +314,12 @@ class Bot(Thread):
         if len(existing) == 1:
             # A single attempt produced media, no merge needed. It may still be
             # stored as a part file if an earlier attempt failed.
-            if existing[0] != base:
+            if existing[0] != base and self._isReadablePart(existing[0]):
                 try:
-                    os.replace(existing[0], base)
+                    with staging(Path(base).parent) as folder:
+                        staged = folder / Path(base).name
+                        os.link(existing[0], staged)
+                        publish(folder, [staged], [Path(existing[0])])
                 except OSError as e:
                     self.logger.warning(e)
             return
@@ -309,12 +333,17 @@ class Bot(Thread):
                     f'Recording part {os.path.basename(part)} is damaged, keeping it as a separate file'
                 )
 
-        if base in existing and base not in usable:
-            # Never replace a damaged file that still holds recorded media.
-            return
-        if len(usable) < 2:
+        if len(usable) != len(existing):
             return
 
+        profiles = []
+        for part in usable:
+            profile = probe_media(part, FFMPEG_PATH)
+            if profile is None or (profiles and profile[0] != profiles[0][0]):
+                self.logger.warning('Recording parts have incompatible or unreadable streams; keeping them separate')
+                return
+            profiles.append(profile)
+        expected = [sum(counts) if all(counts) else 0 for counts in zip(*(p[1] for p in profiles))]
         total_size = sum(os.path.getsize(part) for part in usable)
         stem, ext = os.path.splitext(base)
         list_path = stem + '.concat.txt'
@@ -332,14 +361,21 @@ class Bot(Thread):
                     '-hide_banner',
                     '-loglevel',
                     'error',
+                    # Allow FFmpeg to normalize overlapping AAC priming
+                    # timestamps at joins. Check errors and frame counts below.
                     '-f',
                     'concat',
                     '-safe',
                     '0',
                     '-i',
                     list_path,
+                    '-map',
+                    '0:v:0',
+                    '-map',
+                    '0:a:0?',
                     '-c',
                     'copy',
+                    *(['-movflags', '+faststart'] if ext == '.mp4' else []),
                     '-y',
                     merged_path,
                 ],
@@ -350,14 +386,19 @@ class Bot(Thread):
             merged_size = os.path.getsize(merged_path) if os.path.exists(merged_path) else 0
             # The concat demuxer reports success even when it stops at a part
             # it cannot read, so a much smaller result means a partial merge.
-            if result.ok and merged_size >= total_size * 0.85:
-                os.replace(merged_path, base)
-                for part in usable:
-                    if part != base:
-                        try:
-                            os.unlink(part)
-                        except OSError:
-                            pass
+            merged = probe_media(merged_path, FFMPEG_PATH) if result.ok and merged_size else None
+            if (
+                merged
+                and not result.stderr
+                and merged_size >= total_size * 0.85
+                and len(merged[1]) == len(expected)
+                and all(not count or actual == count for actual, count in zip(merged[1], expected))
+                and decodes(merged_path, FFMPEG_PATH, FFMPEG_REMUX_TIMEOUT, self.logger)
+            ):
+                with staging(Path(base).parent) as folder:
+                    staged = folder / Path(base).name
+                    os.replace(merged_path, staged)
+                    publish(folder, [staged], [Path(p) for p in usable], replace=Path(base))
             else:
                 self.logger.error('Could not merge recording parts, keeping them separate: ' + format_failure(result))
         except Exception as e:
@@ -373,8 +414,8 @@ class Bot(Thread):
     # Recording file naming used by the downloaders, plus the part suffix
     # applied by nextRecordingFilename().
     _PART_PATTERN = re.compile(r'^(?P<stem>.+)\.part(?P<number>\d+)(?P<ext>\.[^.]+)$')
-    # Raw MPEG-TS the HLS downloader keeps until ffmpeg remuxes it.
-    _TEMP_SUFFIX = '.tmp.ts'
+    _TEMP_SUFFIXES = ('.tmp.ts', '.tmp.mp4', '.capture.mp4', '.agora.mp4', '.easystream.mp4')
+    _TEMP_PATTERN = re.compile(r'\.(?:tmp\.ts|(?:tmp|capture|(?:agora|easystream)(?:-\d+)?)\.mp4)$')
 
     def _orphanedPartGroups(self, folder):
         """Group leftover ``<show>.partN.<ext>`` files by their target file.
@@ -383,11 +424,16 @@ class Bot(Thread):
         (when it exists) and the parts in ascending part number.
         """
         groups = {}
+        pending = set()
         try:
             entries = list(os.scandir(folder))
         except OSError:
             return groups
         for entry in entries:
+            temp = self._TEMP_PATTERN.search(entry.name)
+            if temp:
+                pending.add(re.sub(r'\.part\d+$', '', entry.name[: temp.start()]))
+                continue
             match = self._PART_PATTERN.match(entry.name)
             if not match or not entry.is_file():
                 continue
@@ -395,6 +441,8 @@ class Bot(Thread):
             groups.setdefault(base, []).append((int(match.group('number')), entry.path))
         result = {}
         for base, numbered in groups.items():
+            if os.path.splitext(os.path.basename(base))[0] in pending:
+                continue
             parts = []
             if os.path.isfile(base):
                 parts.append(base)
@@ -413,63 +461,36 @@ class Bot(Thread):
             return False
         with entries as iterator:
             for entry in iterator:
-                if entry.name.startswith(stem) and entry.name.endswith(ext):
+                if (
+                    entry.name.startswith(stem)
+                    and entry.name.endswith(ext)
+                    and entry.name[len(stem) : -len(ext)].isdigit()
+                    and entry.is_file()
+                ):
                     return True
         return False
 
     def _recoverTempRecording(self, temp_path):
-        """Remux a native HLS download that was never turned into a video.
-
-        ``getVideoNativeHLS`` keeps raw MPEG-TS in ``<show>.tmp.ts`` until
-        ffmpeg remuxes it. A kill during the download leaves the file behind
-        and the recorded bytes would otherwise never be playable.
-        """
-        target = temp_path[: -len(self._TEMP_SUFFIX)] + '.' + CONTAINER
-        if self._hasSegmentFiles(target):
-            # SEGMENT_TIME splits the show into separate segment files; the
-            # temp file is only the source for ffmpeg and does not belong in
-            # the folder as an extra full recording.
-            self.log(f'Keeping {os.path.basename(temp_path)}, the show was already split into segment files')
+        match = self._TEMP_PATTERN.search(temp_path)
+        if not match:
             return False
-        try:
-            temp_size = os.path.getsize(temp_path)
-        except OSError:
-            return False
-        if temp_size == 0:
-            try:
-                os.unlink(temp_path)
-            except OSError:
-                pass
-            return False
-        try:
-            target_size = os.path.getsize(target)
-        except OSError:
-            target_size = 0
-        if target_size >= temp_size:
-            # A finished remux keeps the larger, playable file.
-            try:
-                os.unlink(temp_path)
-            except OSError:
-                pass
-            return True
-
-        result = run_bounded(
-            [FFMPEG_PATH, '-hide_banner', '-loglevel', 'error', '-y', '-i', temp_path, '-c', 'copy', target],
-            timeout=FFMPEG_REMUX_TIMEOUT,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.PIPE,
-        )
-        if not result.ok or not os.path.exists(target) or os.path.getsize(target) == 0:
-            self.logger.warning(
-                f'Could not recover {os.path.basename(temp_path)}, keeping it: ' + format_failure(result)
-            )
-            return False
-        try:
+        if not os.path.getsize(temp_path):
             os.unlink(temp_path)
-        except OSError:
-            pass
-        self.log(f'Recovered {os.path.basename(target)} from an interrupted download')
-        return True
+            return False
+        capture = match.group() == '.capture.mp4'
+        target = temp_path[: match.start()] + ('.mp4' if capture else '.' + CONTAINER)
+        if self._hasSegmentFiles(target):
+            self.logger.warning(f'Segments already exist, retaining {temp_path}')
+            return False
+        return remux(
+            temp_path,
+            target,
+            ffmpeg=FFMPEG_PATH,
+            timeout=FFMPEG_REMUX_TIMEOUT,
+            logger=self.logger,
+            segment_time=None if capture else SEGMENT_TIME,
+            input_options=('-ignore_editlist', '1') if match.group() == '.tmp.mp4' else (),
+        )
 
     def recoverOrphanedRecordings(self):
         """Finish recordings a previous process left behind.
@@ -480,16 +501,17 @@ class Bot(Thread):
         """
         if getattr(self, '_recoveredRecordings', False):
             return
-        self._recoveredRecordings = True
         folder = self.outputFolder
         if not os.path.isdir(folder):
             return
 
+        resume_publications(folder)
+        self._recoveredRecordings = True
         try:
             for entry in list(os.scandir(folder)):
                 if not entry.is_file():
                     continue
-                if entry.name.endswith(self._TEMP_SUFFIX):
+                if self._TEMP_PATTERN.search(entry.name):
                     try:
                         self._recoverTempRecording(entry.path)
                     except Exception as e:
@@ -529,10 +551,23 @@ class Bot(Thread):
             if self.quitting:
                 break
 
+            folder = self.outputFolder
+            try:
+                with recording_lock(folder):
+                    self._recoveredRecordings = False
+                    self._monitor(folder)
+            except OSError as exc:
+                self.logger.warning(f'Recording folder unavailable, retrying: {exc}')
+                self._sleep(2)
+
+    def _monitor(self, folder):
+        while self.running and not self.quitting and self.outputFolder == folder:
             try:
                 self.recoverOrphanedRecordings()
-            except Exception as e:
-                self.logger.exception(e)
+            except (OSError, ValueError, KeyError, TypeError) as exc:
+                # Never re-merge potentially committed parts, but a conflict
+                # in an older show must not block new recordings.
+                self.logger.error(f'Skipping orphan recovery; could not resume publication: {exc}')
 
             offline_time = self.long_offline_timeout + 1  # Don't start polling when streamer was offline at start
             while self.running:
@@ -551,7 +586,9 @@ class Bot(Thread):
                     # The show is over when the streamer is no longer online.
                     # Errors while a show is running only interrupt the stream,
                     # so keep the recording open and resume it later.
-                    if self.hasRecordingInProgress() and self.sc not in (
+                    if self.outputFolder != folder:
+                        break  # A site renamed the streamer. Reacquire ownership first.
+                    if (self.hasRecordingInProgress() or getattr(self, '_hls_history', None)) and self.sc not in (
                         Status.PUBLIC,
                         Status.RESTRICTED,
                         Status.ERROR,
@@ -597,6 +634,8 @@ class Bot(Thread):
                                 self.logger.error(self.status())
                                 self._sleep(self.sleep_on_error)
                                 continue
+                            if not self.running:
+                                break
                             self.log('Started downloading show')
                             self.recording = True
                             file = self.nextRecordingFilename()
@@ -635,6 +674,14 @@ class Bot(Thread):
                     self.recording = False
                     self._sleep(self.sleep_on_error)
                     continue
+                finally:
+                    playlist = getattr(self, '_local_playlist', None)
+                    if playlist is not None:
+                        self._local_playlist = None
+                        try:
+                            playlist.unlink(missing_ok=True)
+                        except OSError as exc:
+                            self.logger.warning(f'Could not remove temporary playlist: {exc}')
 
                 if self.quitting:
                     break
@@ -780,7 +827,10 @@ class Bot(Thread):
                 master_text = result.text
 
             content = self.selectCmafMaster(url, master_text)
-            return self._writeMasterPlaylist(content) if content is not None else url
+            if content is None:
+                return url
+            self._local_playlist = self._writeMasterPlaylist(content)
+            return self._local_playlist
         except Exception as e:
             self.logger.warning(f"Failed to build local CMAF master playlist ({e}), falling back to master URL")
             return url

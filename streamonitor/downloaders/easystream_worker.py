@@ -859,7 +859,7 @@ class EasyStreamSession:
         ]
         if key_hex:
             args.extend(["-decryption_key", key_hex])
-        args.extend(["-i", "pipe:0", "-c", "copy", self.output])
+        args.extend(["-i", "pipe:0", "-c", "copy", "-movflags", "+frag_keyframe", self.output])
         try:
             self.ffmpeg = await asyncio.create_subprocess_exec(
                 *args,

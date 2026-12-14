@@ -14,7 +14,6 @@ from __future__ import annotations
 
 import glob
 import os
-import subprocess
 import threading
 import time
 from dataclasses import dataclass
@@ -24,7 +23,7 @@ import parameters
 from parameters import CONTAINER, DEBUG, FFMPEG_PATH
 from streamonitor.bot import Bot
 from streamonitor.downloaders.agora_webrtc import AgoraBackendUnavailable, AgoraWebRTCBackend
-from streamonitor.downloaders.process import format_failure, run_bounded
+from streamonitor.downloaders.recording import remux
 
 # A valid MP4 has at least a moov atom and a few frames.  This rejects the
 # header-only file the recorder leaves when the muxer could not open a stream.
@@ -82,106 +81,23 @@ def _segment_prefix(filename: str, suffix: str = "") -> tuple[str, str]:
     """Return the output folder and the segment pattern's name prefix."""
     folder = os.path.dirname(os.path.abspath(filename))
     stem = os.path.splitext(os.path.basename(filename))[0]
-    parts = stem.rsplit("-", maxsplit=2)
-    if len(parts) == 3 and len(parts[1]) == 8 and parts[2][:6].isdigit():
-        username = parts[0]
-    else:
-        username = stem
-    return folder, f"{username}-%Y%m%d-%H%M%S{suffix}.{CONTAINER}"
-
-
-def _write_debug_log(path: str, data) -> None:
-    if not data:
-        return
-    try:
-        with open(path, "wb") as log:
-            log.write(data)
-    except OSError:
-        pass
+    # Offline muxing can produce many segments within the same second.
+    return folder, f"{stem}_%05d{suffix}.{CONTAINER}"
 
 
 def finalize_recording(source: str, filename: str, logger=None, suffix: str = "") -> bool:
-    """Remux a recorder file into the configured container.
-
-    Returns ``True`` only when ffmpeg produced at least one non-empty output
-    file.  The source is removed on success.
-    """
-    if not source or not os.path.isfile(source) or os.path.getsize(source) <= 0:
-        if logger is not None:
-            logger.warning("Agora recording produced no media")
-        return False
-
-    os.makedirs(os.path.dirname(os.path.abspath(filename)), exist_ok=True)
-    folder, segment_pattern = _segment_prefix(filename, suffix)
-    container = CONTAINER
-    cmd = [FFMPEG_PATH, "-y", "-i", source, "-c", "copy"]
-
-    before: set[str] = set()
-    if parameters.SEGMENT_TIME is not None:
-        before = set(glob.glob(os.path.join(folder, f"*{suffix}.{container}")))
-        cmd.extend(
-            [
-                "-f",
-                "segment",
-                "-reset_timestamps",
-                "1",
-                "-segment_time",
-                str(parameters.SEGMENT_TIME),
-                "-strftime",
-                "1",
-                os.path.join(folder, segment_pattern),
-            ]
-        )
-        output_path = None
-    else:
-        output_path = os.path.splitext(filename)[0] + "." + container
-        cmd.append(output_path)
-
-    try:
-        result = run_bounded(
-            cmd,
-            timeout=parameters.FFMPEG_REMUX_TIMEOUT,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.PIPE,
-        )
-    except OSError as error:
-        if logger is not None:
-            logger.error(f"Failed to run ffmpeg: {error}")
-        return False
-
-    if DEBUG:
-        _write_debug_log(filename + ".postprocess_stderr.log", result.stderr)
-        _write_debug_log(filename + ".postprocess_stdout.log", result.stdout)
-
-    if result.timed_out:
-        if logger is not None:
-            logger.error(f"ffmpeg timed out after {parameters.FFMPEG_REMUX_TIMEOUT}s finalizing the Agora recording")
-        return False
-
-    if result.returncode != 0:
-        if logger is not None:
-            logger.error(f"ffmpeg could not finalize the Agora recording ({format_failure(result)})")
-        return False
-
-    if output_path is not None:
-        produced = [output_path] if os.path.isfile(output_path) else []
-    else:
-        after = set(glob.glob(os.path.join(folder, f"*{suffix}.{container}")))
-        produced = [path for path in after - before if os.path.isfile(path)]
-
-    produced = [path for path in produced if os.path.getsize(path) >= _MIN_PLAYABLE_SIZE]
-    if not produced:
-        if logger is not None:
-            logger.error("ffmpeg produced no playable Agora recording")
-        return False
-
-    try:
-        os.unlink(source)
-    except OSError:
-        pass
-    if logger is not None:
-        logger.info(f"Agora recording saved: {', '.join(sorted(produced))}")
-    return True
+    target = os.path.splitext(filename)[0] + '.' + CONTAINER
+    return remux(
+        source,
+        target,
+        ffmpeg=FFMPEG_PATH,
+        timeout=parameters.FFMPEG_REMUX_TIMEOUT,
+        logger=logger,
+        segment_time=parameters.SEGMENT_TIME,
+        minimum_size=_MIN_PLAYABLE_SIZE,
+        segment_pattern=_segment_prefix(filename, suffix)[1],
+        debug=DEBUG,
+    )
 
 
 class AgoraDownloader:
@@ -230,9 +146,12 @@ class AgoraDownloader:
         credentials = self.stream.credentials
         try:
             while True:
-                if self._stopped.is_set():
+                if self._stopped.is_set() or not getattr(self.bot, 'running', True):
                     break
-                part_filename = _part_filename(filename, part + 1)
+                if part and getattr(self.bot, 'recording_base', None):
+                    part_filename = self.bot.nextRecordingFilename()
+                else:
+                    part_filename = _part_filename(filename, part + 1)
                 success, restart = self._record_part(credentials, part_filename)
                 self._success.append(success)
                 if restart is None:
@@ -421,7 +340,6 @@ class AgoraDownloader:
             source,
             filename,
             self.bot.logger,
-            suffix=getattr(self.bot, "filename_extra_suffix", ""),
         )
         if not success and failed:
             self._log("error", "Agora recording failed and could not be finalized")
@@ -459,7 +377,11 @@ class AgoraDownloader:
         if os.path.isfile(temp) and os.path.getsize(temp) > 0:
             return temp
         base = os.path.splitext(temp)[0]
-        candidates = [path for path in glob.glob(base + "*.mp4") if os.path.isfile(path) and os.path.getsize(path) > 0]
+        candidates = [
+            path
+            for path in glob.glob(glob.escape(base) + "*.mp4")
+            if os.path.isfile(path) and os.path.getsize(path) > 0
+        ]
         if not candidates:
             return None
         return max(candidates, key=os.path.getmtime)

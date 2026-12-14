@@ -19,8 +19,8 @@ Reliability contract:
 from __future__ import annotations
 
 import os
-import subprocess
 import threading
+import time
 from collections import OrderedDict
 from urllib.parse import urljoin
 
@@ -31,6 +31,7 @@ from parameters import (
     DEBUG,
     FFMPEG_PATH,
     FFMPEG_REMUX_TIMEOUT,
+    FFMPEG_STALL_TIMEOUT,
     HLS_PLAYLIST_TIMEOUT,
     HLS_SEGMENT_TIMEOUT,
     HLS_STOP_DEADLINE,
@@ -40,7 +41,7 @@ from parameters import (
     HTTP_RETRY_MAX_DELAY,
     SEGMENT_TIME,
 )
-from streamonitor.downloaders.process import format_failure, run_bounded
+from streamonitor.downloaders.recording import remux, wait_for_capture
 from streamonitor.downloaders.transport import (
     RetryPolicy,
     TransferCancelled,
@@ -83,7 +84,7 @@ def _retry_policy(read_timeout: float) -> RetryPolicy:
     )
 
 
-def _prune_history(history: OrderedDict[str, None], current: set[str], cap: int = _MAX_SEGMENT_HISTORY) -> None:
+def _prune_history(history: OrderedDict, current: set[str], cap: int = _MAX_SEGMENT_HISTORY) -> None:
     """Drop entries the current playlist window no longer contains.
 
     A valid live playlist only moves forward, so forgotten segments cannot
@@ -107,97 +108,48 @@ def _playlist_wait(playlist) -> float:
     return min(_MAX_PLAYLIST_WAIT, max(_MIN_PLAYLIST_WAIT, wait))
 
 
-def _segment_urls(playlist, base_url):
-    """Return playlist URIs resolved against the playlist URL.
+class _Progress:
+    """One show's committed media, shared by all its reconnect attempts."""
 
-    EXT-X-MAP initialisation segments are included because fragmented MP4
-    playlists need them before their media segments.
-    """
-    urls = []
-    seen = set()
-    for segment in list(playlist.segment_map) + list(playlist.segments):
-        uri = getattr(segment, 'uri', None)
-        if not uri:
-            continue
-        resolved = urljoin(base_url, uri)
-        if resolved not in seen:
-            seen.add(resolved)
-            urls.append(resolved)
-    return urls
+    def __init__(self):
+        self.last: tuple[int, int] | None = None
+        self.urls = OrderedDict()
+
+    def pending(self, playlist, sequenced, url):
+        epoch = playlist.discontinuity_sequence or 0
+        if not sequenced:
+            _prune_history(self.urls, {urljoin(url, s.uri) for s in playlist.segments if s.uri})
+        for segment in playlist.segments:
+            epoch += int(bool(segment.discontinuity))
+            # LL-HLS can list parts before the full segment has a URI. Wait
+            # for it rather than fetching the playlist and committing its sequence.
+            if not segment.uri:
+                continue
+            key = (epoch, segment.media_sequence) if sequenced else None
+            media = urljoin(url, segment.uri)
+            if key is not None:
+                if (
+                    self.last is not None
+                    and key <= self.last
+                    and (playlist.discontinuity_sequence is not None or key[1] <= self.last[1])
+                ):
+                    continue
+            elif self.urls.get(media) == epoch:
+                continue
+            init = urljoin(url, segment.init_section.uri) if segment.init_section else None
+            yield media, init, epoch, key
 
 
 def _remux(self, tmpfilename, filename):
-    """Remux downloaded MPEG-TS into the configured container.
-
-    Returns ``True`` only when the recording is usable.  On failure the temp
-    file is deliberately kept for ``recoverOrphanedRecordings``.
-    """
-    output_path = filename
-    cmd = [FFMPEG_PATH, '-hide_banner', '-loglevel', 'error', '-i', tmpfilename, '-c:a', 'copy', '-c:v', 'copy']
-    if SEGMENT_TIME is not None:
-        suffix = getattr(self, 'filename_extra_suffix', '')
-        output_path = filename[: -len('.' + CONTAINER)] + '_%03d' + suffix + '.' + CONTAINER
-        cmd.extend(
-            [
-                '-f',
-                'segment',
-                '-reset_timestamps',
-                '1',
-                '-segment_time',
-                str(SEGMENT_TIME),
-            ]
-        )
-    cmd.append(output_path)
-
-    try:
-        result = run_bounded(
-            cmd,
-            timeout=FFMPEG_REMUX_TIMEOUT,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.PIPE,
-        )
-    except OSError as exc:
-        self.logger.error(f'Could not run ffmpeg to finalize the HLS recording: {exc}')
-        return False
-
-    if DEBUG:
-        _write_debug_log(filename + '.postprocess_stderr.log', result.stderr)
-        _write_debug_log(filename + '.postprocess_stdout.log', result.stdout)
-
-    if result.timed_out:
-        self.logger.error(
-            f'ffmpeg did not finalize the HLS recording within {FFMPEG_REMUX_TIMEOUT}s; '
-            f'keeping {os.path.basename(tmpfilename)} for recovery'
-        )
-        return False
-
-    if result.returncode != 0:
-        # 255 is what ffmpeg reports when it is killed, usually by a stop
-        # request.  The downloaded segments are still valid, so keep them for
-        # recoverOrphanedRecordings() instead of discarding useful output.
-        if result.returncode == 255:
-            if SEGMENT_TIME is not None:
-                return True
-            return os.path.exists(output_path) and os.path.getsize(output_path) > 0
-        self.logger.error(f'ffmpeg could not finalize the HLS recording ({format_failure(result)})')
-        return False
-
-    # The remux succeeded, so the raw segments are no longer needed.
-    try:
-        os.remove(tmpfilename)
-    except OSError:
-        pass
-    return True
-
-
-def _write_debug_log(path, data):
-    if not data:
-        return
-    try:
-        with open(path, 'wb') as log:
-            log.write(data)
-    except OSError:
-        pass
+    return remux(
+        tmpfilename,
+        filename,
+        ffmpeg=FFMPEG_PATH,
+        timeout=FFMPEG_REMUX_TIMEOUT,
+        logger=self.logger,
+        segment_time=SEGMENT_TIME,
+        debug=DEBUG,
+    )
 
 
 def getVideoNativeHLS(self, url, filename, m3u_processor=None):
@@ -206,6 +158,9 @@ def getVideoNativeHLS(self, url, filename, m3u_processor=None):
     tmpfilename = filename[: -len('.' + CONTAINER)] + '.tmp.ts'
     session = requests.Session()
     error = False
+    progress = getattr(self, '_hls_history', None)
+    if progress is None:
+        self._hls_history = progress = _Progress()
 
     playlist_policy = _retry_policy(HLS_PLAYLIST_TIMEOUT)
     segment_policy = _retry_policy(HLS_SEGMENT_TIMEOUT)
@@ -229,36 +184,42 @@ def getVideoNativeHLS(self, url, filename, m3u_processor=None):
             if not content:
                 raise TransportError('playlist decoder returned no content', url=url)
         try:
-            return m3u8.loads(content)
+            return m3u8.loads(content), '#EXT-X-MEDIA-SEQUENCE:' in content
         except Exception as exc:  # noqa: BLE001 - malformed playlist
             raise TransportError(f'malformed playlist: {exc}', url=url) from exc
 
     def execute():
         nonlocal error
-        history: OrderedDict[str, None] = OrderedDict()
+        last_init = None
+        last_progress = time.monotonic()
         try:
-            with open(tmpfilename, 'wb') as outfile:
+            with open(tmpfilename, 'xb') as outfile:
                 while not cancel.is_set():
-                    playlist = fetch_playlist()
+                    playlist, sequenced = fetch_playlist()
                     if cancel.is_set():
                         return
-                    urls = _segment_urls(playlist, url)
-                    if not urls:
+                    if not playlist.segments:
                         # An empty live playlist means the show is over.
                         return
 
-                    # Keep the history bounded by the current playlist window.
-                    # Segments outside the window cannot reappear in a valid
-                    # live playlist, so forgetting them is safe.
-                    _prune_history(history, set(urls))
-
-                    pending = [chunk_url for chunk_url in urls if chunk_url not in history]
-                    for chunk_url in pending:
+                    advanced = False
+                    for chunk_url, init, epoch, key in progress.pending(playlist, sequenced, url):
                         if cancel.is_set():
                             return
                         self.debug('Downloading ' + redact_url(chunk_url))
                         # Buffer the complete body first: a retry must never
                         # append a partial segment to the output twice.
+                        header = b''
+                        if init and init != last_init:
+                            header = fetch(
+                                session,
+                                init,
+                                headers=self.headers,
+                                cookies=self.cookies,
+                                policy=segment_policy,
+                                cancel=cancel,
+                                logger=self.logger,
+                            )
                         body = fetch(
                             session,
                             chunk_url,
@@ -271,13 +232,25 @@ def getVideoNativeHLS(self, url, filename, m3u_processor=None):
                         if cancel.is_set():
                             return
                         try:
+                            if header:
+                                outfile.write(header)
                             outfile.write(body)
                             outfile.flush()
                         except OSError as exc:
                             raise TransportError(f'could not write segment: {exc}', url=chunk_url) from exc
-                        history[chunk_url] = None
+                        last_init = init
+                        if key is not None:
+                            progress.last = key
+                        else:
+                            progress.urls[chunk_url] = epoch
+                        advanced = True
+                        last_progress = time.monotonic()
 
-                    if not pending:
+                    if playlist.is_endlist:
+                        return
+                    if not advanced:
+                        if FFMPEG_STALL_TIMEOUT and time.monotonic() - last_progress >= FFMPEG_STALL_TIMEOUT:
+                            raise TransportError('playlist stopped advancing', url=url)
                         if cancel.wait(_playlist_wait(playlist)):
                             return
         except TransferCancelled:
@@ -296,12 +269,13 @@ def getVideoNativeHLS(self, url, filename, m3u_processor=None):
         self.stopDownloadFlag = True
 
     process = threading.Thread(target=execute, name=f'HLS-{getattr(self, "username", "recording")}', daemon=True)
-    process.start()
     self.stopDownload = terminate
     still_alive = False
     try:
-        process.join(HLS_STOP_DEADLINE)
-        still_alive = process.is_alive()
+        if not getattr(self, 'running', True) or os.path.exists(tmpfilename):
+            return False
+        process.start()
+        still_alive = not wait_for_capture(process, cancel, HLS_STOP_DEADLINE)
         if still_alive:
             error = True
             self.logger.error(
@@ -317,15 +291,7 @@ def getVideoNativeHLS(self, url, filename, m3u_processor=None):
             except Exception:  # noqa: BLE001 - cleanup must not mask the result
                 pass
 
-    # A failed worker that wrote nothing leaves only an empty placeholder.
-    # Anything with media stays for recoverOrphanedRecordings().
-    if not still_alive and os.path.exists(tmpfilename) and os.path.getsize(tmpfilename) == 0:
-        try:
-            os.remove(tmpfilename)
-        except OSError:
-            pass
-
-    if error or still_alive:
+    if still_alive:
         return False
 
     if not os.path.exists(tmpfilename):
@@ -338,4 +304,4 @@ def getVideoNativeHLS(self, url, filename, m3u_processor=None):
             pass
         return False
 
-    return _remux(self, tmpfilename, filename)
+    return _remux(self, tmpfilename, filename) and not error
