@@ -140,7 +140,7 @@ For MP4 recordings, FFmpeg writes crash-recoverable `.capture.mp4` files while l
 
 The next time the streamer starts, the monitor resumes interrupted file publication, retries unfinished captures (`.capture.mp4`, `.tmp.ts`, `.tmp.mp4`, `.agora.mp4`, `.easystream.mp4`) and merges compatible parts. If the last MP4 fragment is incomplete, it tries to save the complete playable prefix and keeps the original. Merged videos are decoded before the originals are removed. If validation fails, times out (`STRMNTR_FFMPEG_REMUX_TIMEOUT`, default 900 seconds), or an output already exists, check the log before deleting retained files.
 
-Each streamer folder has a persistent `.streamonitor.lock` file. The operating system releases the lock when the monitor closes. Leave `.streamonitor-*` staging directories in place so the monitor can finish interrupted operations on restart.
+Enabled monitors keep their lock files in `.streamonitor-locks/` under the downloads directory. All instances sharing recordings need write access to this directory and permission to create it if missing. Stopping monitoring releases ownership after cleanup, but the lock files stay in place so all processes lock the same file.
 
 You also have to add decryption keys yourself for StripChat in the
 `stripchat_mouflon_keys.json` file. This file is ignored by git; override its

@@ -5,15 +5,18 @@ import logging
 import os
 import shutil
 import subprocess
+import sys
 from pathlib import Path
 from unittest.mock import Mock
 
 import pytest
 
 from streamonitor import bot as bot_module
-from streamonitor.bot import Bot
+from streamonitor.bot import Bot, RoomIdBot
 from streamonitor.downloaders import publication
 from streamonitor.downloaders.recording import remux
+from streamonitor.enums import Status
+from streamonitor.manager import Manager
 from streamonitor.sites.myfreecams import MyFreeCams
 from streamonitor.sites.stripchat_vr import StripChatVR
 
@@ -157,6 +160,102 @@ def test_later_segments_do_not_hide_earlier_capture(bot, video, monkeypatch):
     bot.recoverOrphanedRecordings()
     assert not source.exists() and later.read_bytes() == b'later'
     assert frames(video.with_name('show_000.mp4')) == 15
+
+
+@pytest.mark.parametrize('cls', [Bot, RoomIdBot])
+def test_disabled_monitor_stays_idle_after_add_and_reload(cls, tmp_path, monkeypatch):
+    monkeypatch.setattr(bot_module, 'DOWNLOADS_DIR', str(tmp_path))
+    monkeypatch.setattr(cls, 'siteslug', 'test')
+    instance = cls('test', room_id='123') if cls is RoomIdBot else cls('test')
+    monkeypatch.setattr(Bot, 'createInstance', lambda *_: instance)
+    monkeypatch.setattr(instance, 'start', Mock())
+    manager = Manager([])
+    saved = []
+    monkeypatch.setattr(manager, 'saveConfig', lambda: saved.append(instance.export()))
+    assert manager.do_add(None, 'test', 'test', start_monitoring=False).startswith('Added')
+    assert saved[0]['running'] is False
+    for worker in (instance, cls.fromConfig(saved[0])):
+        assert not worker.running
+        monkeypatch.setattr(bot_module, 'sleep', lambda _, bot=worker: bot.stop(None, None, thread_too=True))
+        worker.run()
+        assert not list(tmp_path.iterdir())
+
+
+def test_offline_monitor_leaves_folder_untouched_until_capture(tmp_path, monkeypatch):
+    monkeypatch.setattr(bot_module, 'DOWNLOADS_DIR', str(tmp_path))
+    monkeypatch.setattr(Bot, 'siteslug', 'test')
+    worker = Bot.fromConfig({'username': 'test'})
+    folder = Path(worker.outputFolder)
+    folder.mkdir()
+    legacy = folder / '.streamonitor.lock'
+    legacy.touch()
+    before = folder.stat().st_mtime_ns, legacy.stat().st_mtime_ns
+    monkeypatch.setattr(worker, 'getStatus', lambda: Status.OFFLINE)
+    monkeypatch.setattr(worker, '_sleep', lambda _: worker.stop(None, None))
+    monkeypatch.setattr(bot_module, 'sleep', lambda _: worker.stop(None, None, thread_too=True))
+    worker.run()
+    assert (folder.stat().st_mtime_ns, legacy.stat().st_mtime_ns) == before
+    legacy.unlink()
+    folder.rmdir()
+    worker.quitting = False
+    worker.restart()
+    worker.run()
+    assert not folder.exists()
+    with publication.recording_lock(folder):
+        assert not folder.exists()
+        assert Path(worker.nextRecordingFilename()).parent == folder
+        assert list(folder.iterdir()) == []
+
+
+def test_rename_reacquires_ownership_before_recovery(tmp_path, monkeypatch):
+    monkeypatch.setattr(bot_module, 'DOWNLOADS_DIR', str(tmp_path))
+    monkeypatch.setattr(Bot, 'siteslug', 'test')
+    worker = Bot.fromConfig({'username': 'old'})
+    old = worker.outputFolder
+    recovered = []
+
+    def recover():
+        with pytest.raises(OSError), publication.recording_lock(worker.outputFolder):
+            pytest.fail('recovery ran without ownership')
+        recovered.append(worker.username)
+        if worker.username == 'new':
+            with publication.recording_lock(old):
+                worker.stop(None, None, thread_too=True)
+
+    def rename():
+        worker.setUsername('new')
+        return Status.OFFLINE
+
+    monkeypatch.setattr(worker, 'recoverOrphanedRecordings', recover)
+    monkeypatch.setattr(worker, 'getStatus', rename)
+    monkeypatch.setattr(worker, '_sleep', lambda _: pytest.fail('unexpected retry'))
+    worker.run()
+    assert recovered == ['old', 'new']
+
+
+def test_lock_excludes_other_process_until_crash(tmp_path):
+    folder = tmp_path / 'streamer'
+    script = '''
+import os, sys
+from streamonitor.downloaders.publication import recording_lock
+with recording_lock(sys.argv[1]):
+    print('locked', flush=True)
+    sys.stdin.readline()
+    os._exit(0)
+'''
+    with subprocess.Popen(
+        [sys.executable, '-c', script, str(folder)], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True
+    ) as child:
+        assert child.stdout is not None
+        assert child.stdout.readline() == 'locked\n'
+        with pytest.raises(OSError), publication.recording_lock(folder):
+            pytest.fail('second owner acquired the same destination')
+        with publication.recording_lock(tmp_path / 'other'):
+            assert not folder.exists()
+        child.communicate('exit\n', timeout=10)
+    assert child.returncode == 0
+    with publication.recording_lock(folder):
+        assert not folder.exists()
 
 
 def test_readded_bot_waits_for_open_capture(bot, monkeypatch):
