@@ -3,7 +3,7 @@ name = "streamonitor"
 version = "0.1.0"
 description = "Monitor and record live streams from various websites."
 readme = "README.md"
-requires-python = ">=3.10"
+requires-python = ">=3.11.5"
 dependencies = [
     "aiortc",
     "av",
@@ -37,7 +37,7 @@ dev = [
 package = false
 
 [tool.ruff]
-target-version = "py310"
+target-version = "py311"
 line-length = 120
 extend-exclude = [".venv", "downloads"]
 
@@ -59,7 +59,7 @@ known-first-party = ["parameters", "streamonitor"]
 "__init__.py" = ["F401"]  # re-exports are part of the package API
 
 [tool.mypy]
-python_version = "3.10"
+python_version = "3.11"
 # Incremental boundary policy: check configuration, service, backend, model and
 # utility modules first. Bodies of untyped functions are not checked yet; add
 # annotations to new code instead of widening ignores.

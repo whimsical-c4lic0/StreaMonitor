@@ -31,7 +31,7 @@ Currently not supported:
 There are hundreds of clones of the sites above, you can read about them on [this site](https://adultwebcam.site/clone-sites-by-platform/).
 
 ## Requirements
-* Python 3
+* Python 3.11.5 or newer
   * Install the project dependencies with [uv](https://docs.astral.sh/uv/): `uv sync`.
 * FFmpeg and ffprobe
 
